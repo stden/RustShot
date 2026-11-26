@@ -381,6 +381,7 @@ fn parse_settings_json_roundtrip() {
         default_format: "jpg".to_string(),
         recording_fps: 60,
         auto_start: false,
+        ..rustshot::settings::Settings::default()
     };
     let json = rustshot::settings::format_settings_json(&original);
     let parsed = rustshot::settings::parse_settings_json(&json);
@@ -419,6 +420,7 @@ fn format_and_parse_settings_preserves_all_fields() {
         default_format: "bmp".to_string(),
         recording_fps: 120,
         auto_start: false,
+        ..rustshot::settings::Settings::default()
     };
     let json = rustshot::settings::format_settings_json(&original);
     let parsed = rustshot::settings::parse_settings_json(&json);
@@ -923,6 +925,7 @@ fn parse_settings_json_windows_backslash_roundtrip() {
         default_format: "png".to_string(),
         recording_fps: 30,
         auto_start: true,
+        ..rustshot::settings::Settings::default()
     };
     let json = rustshot::settings::format_settings_json(&original);
     let parsed = rustshot::settings::parse_settings_json(&json);
@@ -938,6 +941,7 @@ fn parse_settings_json_paths_with_quotes_roundtrip() {
         default_format: "png".to_string(),
         recording_fps: 30,
         auto_start: true,
+        ..rustshot::settings::Settings::default()
     };
     let json = rustshot::settings::format_settings_json(&original);
     let parsed = rustshot::settings::parse_settings_json(&json);

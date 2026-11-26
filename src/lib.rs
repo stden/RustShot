@@ -50,6 +50,8 @@ mod gdi;
 
 pub mod capture;
 pub mod cli;
+pub mod hotkeys;
+pub mod latency;
 #[cfg(target_os = "linux")]
 pub mod portal;
 pub mod record;

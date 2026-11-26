@@ -650,7 +650,15 @@ pub fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
 
 /// List all available screens as human-readable strings (e.g. `"Screen 0: 1920x1080"`).
 pub fn list_screens() -> Vec<String> {
+    list_screens_checked().unwrap_or_default()
+}
+
+/// List screens while preserving unsupported-backend and enumeration errors.
+pub fn list_screens_checked() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "linux")]
+    crate::portal::ensure_x11_operation(crate::portal::current_backend(), "Screen listing")?;
     Screen::all()
+        .map_err(|error| format!("Failed to get screens: {error}"))
         .map(|screens| {
             screens
                 .iter()
@@ -663,7 +671,6 @@ pub fn list_screens() -> Vec<String> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Convert screen enumeration results into an explicit benchmark screen count.

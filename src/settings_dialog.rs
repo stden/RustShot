@@ -1,6 +1,6 @@
 //! Native Win32 settings dialog (Windows-only).
 //!
-//! Opens a modal window with controls for all [`Settings`] fields.
+//! Opens a modal window for capture, recording, and startup preferences.
 //! Called from the tray menu "Settings" item instead of opening
 //! `settings.json` in notepad.
 
@@ -228,7 +228,14 @@ unsafe fn handle_command(hwnd: HWND, id: i32) {
         hwnd,
         id,
         |owner| unsafe { browse_folder(owner) },
-        save_settings,
+        |edited| {
+            // The dialog has no controls for keyboard shortcuts or future settings.
+            let mut merged = edited.clone();
+            let saved = load_settings();
+            merged.hotkeys = saved.hotkeys;
+            merged.extra_fields = saved.extra_fields;
+            save_settings(&merged)
+        },
         crate::sync_autorun,
         |owner, msg| unsafe { show_error(owner, msg) },
     );
@@ -506,6 +513,7 @@ fn build_settings_from_inputs(
         default_format: format_index_to_name(format_selection).to_string(),
         recording_fps: validate_fps_input(fps_text)?,
         auto_start,
+        ..Settings::default()
     })
 }
 
@@ -939,6 +947,7 @@ mod tests {
                 default_format: "bmp".to_string(),
                 recording_fps: 60,
                 auto_start: false,
+                ..Settings::default()
             };
             populate_controls(hwnd, &custom);
             let read_back = read_controls(hwnd).unwrap();

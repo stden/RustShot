@@ -1,4 +1,4 @@
-﻿//! Application settings persistence and settings dialog.
+//! Application settings persistence and settings dialog.
 //!
 //! Settings are stored as a JSON file in the OS app-data directory
 //! (`AppData/Roaming/RustShot/settings.json` on Windows).
@@ -13,9 +13,11 @@
 //! (`settings_dialog`); on other platforms the settings
 //! file is opened in the default editor.
 
+use crate::hotkeys::HotkeyBindings;
 use chrono::Local;
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -85,6 +87,10 @@ pub struct Settings {
     pub recording_fps: u32,
     /// Whether to auto-start on Windows login.
     pub auto_start: bool,
+    /// Global shortcuts, applied by the running tray after settings are saved.
+    pub hotkeys: HotkeyBindings,
+    /// Unrecognized top-level JSON values retained for future versions.
+    pub extra_fields: BTreeMap<String, String>,
 }
 
 pub(crate) fn dir_or_current(dir: Option<PathBuf>) -> PathBuf {
@@ -100,6 +106,8 @@ impl Default for Settings {
             default_format: "png".to_string(),
             recording_fps: 30,
             auto_start: true,
+            hotkeys: HotkeyBindings::default(),
+            extra_fields: BTreeMap::new(),
         }
     }
 }
@@ -247,6 +255,21 @@ pub fn format_settings_json(settings: &Settings) -> String {
     buf.push_str(&settings.recording_fps.to_string());
     buf.push_str(",\n  \"auto_start\": ");
     buf.push_str(if settings.auto_start { "true" } else { "false" });
+    for (key, value) in [
+        ("screenshot_hotkey", &settings.hotkeys.screenshot),
+        ("window_hotkey", &settings.hotkeys.window),
+        ("record_hotkey", &settings.hotkeys.record),
+    ] {
+        buf.push_str(&format!(
+            ",\n  \"{key}\": \"{}\"",
+            escape_json_string(value)
+        ));
+    }
+    for (key, value) in &settings.extra_fields {
+        if !is_known_settings_key(key) {
+            buf.push_str(&format!(",\n  \"{}\": {value}", escape_json_string(key)));
+        }
+    }
     buf.push_str("\n}");
     buf
 }
@@ -391,7 +414,88 @@ pub fn parse_settings_json(json: &str) -> Settings {
             .to_string(),
         recording_fps: normalize_recording_fps(recording_fps),
         auto_start,
+        hotkeys: HotkeyBindings {
+            screenshot: extract_json_string(json, "screenshot_hotkey")
+                .unwrap_or_else(|| HotkeyBindings::default().screenshot),
+            window: extract_json_string(json, "window_hotkey")
+                .unwrap_or_else(|| HotkeyBindings::default().window),
+            record: extract_json_string(json, "record_hotkey")
+                .unwrap_or_else(|| HotkeyBindings::default().record),
+        },
+        extra_fields: unknown_json_fields(json),
     }
+}
+
+fn is_known_settings_key(key: &str) -> bool {
+    matches!(
+        key,
+        "screenshots_dir"
+            | "recordings_dir"
+            | "default_format"
+            | "recording_fps"
+            | "auto_start"
+            | "screenshot_hotkey"
+            | "window_hotkey"
+            | "record_hotkey"
+    )
+}
+
+/// Retain raw JSON values, including nested objects and escaped delimiters.
+fn unknown_json_fields(json: &str) -> BTreeMap<String, String> {
+    let bytes = json.as_bytes();
+    let mut fields = BTreeMap::new();
+    let mut index = 0;
+    let mut depth = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' | b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            b'"' => {
+                let Some((end, _)) = scan_json_string_end(bytes, index + 1) else {
+                    break;
+                };
+                let key = unescape_json_string(&json[index + 1..end]);
+                index = end + 1;
+                while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+                    index += 1;
+                }
+                if depth != 1 || bytes.get(index) != Some(&b':') {
+                    continue;
+                }
+                index += 1;
+                let start = index;
+                let mut value_depth = 0usize;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'"' => {
+                            let Some((end, _)) = scan_json_string_end(bytes, index + 1) else {
+                                break;
+                            };
+                            index = end + 1;
+                            continue;
+                        }
+                        b'{' | b'[' => value_depth += 1,
+                        b'}' | b']' if value_depth > 0 => value_depth -= 1,
+                        b',' | b'}' if value_depth == 0 => break,
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                let value = json[start..index].trim();
+                if !is_known_settings_key(&key) && !value.is_empty() {
+                    fields.entry(key).or_insert_with(|| value.to_string());
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    fields
 }
 
 #[allow(dead_code)]
@@ -642,10 +746,30 @@ mod tests {
             default_format: "jpg".to_string(),
             recording_fps: 60,
             auto_start: false,
+            ..Settings::default()
         }
     }
 
     use super::*;
+
+    #[test]
+    fn settings_hotkey_defaults_are_persisted() {
+        let json = format_settings_json(&Settings::default());
+        assert!(json.contains("\"screenshot_hotkey\": \"PrintScreen\""));
+        assert!(json.contains("\"window_hotkey\": \"Alt+PrintScreen\""));
+        assert!(json.contains("\"record_hotkey\": \"Ctrl+Shift+R\""));
+    }
+
+    #[test]
+    fn settings_preserve_unknown_nested_values_on_round_trip() {
+        let json = r#"{"future":{"text":"escaped \\\" value","array":[1,{"x":true}]},"flag":null,"recording_fps":60}"#;
+        let formatted = format_settings_json(&parse_settings_json(json));
+        assert!(
+            formatted.contains(r#""future": {"text":"escaped \\\" value","array":[1,{"x":true}]}"#)
+        );
+        assert!(formatted.contains("\"flag\": null"));
+        assert_eq!(parse_settings_json(&formatted).recording_fps, 60);
+    }
 
     #[test]
     fn settings_default_format_is_png() {
@@ -1114,6 +1238,7 @@ mod tests {
             default_format: "png".to_string(),
             recording_fps: 30,
             auto_start: true,
+            ..Settings::default()
         };
         let json = format_settings_json(&settings);
         let parsed = parse_settings_json(&json);
@@ -1129,6 +1254,7 @@ mod tests {
             default_format: "png".to_string(),
             recording_fps: 30,
             auto_start: true,
+            ..Settings::default()
         };
         let json = format_settings_json(&settings);
         let parsed = parse_settings_json(&json);
@@ -1183,6 +1309,7 @@ mod tests {
             default_format: "bmp".to_string(),
             recording_fps: 120,
             auto_start: false,
+            ..Settings::default()
         };
         let json = format_settings_json(&s);
         assert!(json.contains("/custom/shots"));
@@ -1214,6 +1341,7 @@ mod tests {
             default_format: "bmp".to_string(),
             recording_fps: 120,
             auto_start: false,
+            ..Settings::default()
         };
         let json = format_settings_json(&original);
         let parsed = parse_settings_json(&json);
@@ -1682,6 +1810,7 @@ mod tests {
             default_format: "bmp".to_string(),
             recording_fps: 144,
             auto_start: true,
+            ..Settings::default()
         };
         let json = format_settings_json(&settings);
         let loaded = parse_settings_json(&json);
@@ -1895,6 +2024,7 @@ mod tests {
             default_format: "bmp".to_string(),
             recording_fps: 240,
             auto_start: false,
+            ..Settings::default()
         };
         let json = format_settings_json(&original);
         let loaded = parse_settings_json(&json);
@@ -2053,6 +2183,7 @@ mod tests {
             default_format: "jpg".to_string(),
             recording_fps: 24,
             auto_start: true,
+            ..Settings::default()
         };
         let json = format_settings_json(&original);
         let parsed = parse_settings_json(&json);
@@ -2248,6 +2379,7 @@ mod tests {
             default_format: "bmp".to_string(),
             recording_fps: 60,
             auto_start: false,
+            ..Settings::default()
         };
         let cloned = s.clone();
         assert_eq!(s, cloned);
@@ -2283,6 +2415,7 @@ mod tests {
             default_format: "png".to_string(),
             recording_fps: 30,
             auto_start: true,
+            ..Settings::default()
         };
         let json = format_settings_json(&original);
         let parsed = parse_settings_json(&json);
@@ -2562,6 +2695,7 @@ mod tests {
                 default_format: default_format.to_string(),
                 recording_fps,
                 auto_start,
+                ..Settings::default()
             };
 
             let json = format_settings_json(&original);

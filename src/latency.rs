@@ -1,0 +1,302 @@
+//! Optional capture phase timing and percentile aggregation.
+
+use std::time::{Duration, Instant};
+
+/// The automatic work in a capture request, excluding interaction with the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Dispatch,
+    Capture,
+    Prepare,
+    Clipboard,
+}
+
+impl Phase {
+    pub const ALL: [Self; 4] = [
+        Self::Dispatch,
+        Self::Capture,
+        Self::Prepare,
+        Self::Clipboard,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dispatch => "dispatch",
+            Self::Capture => "capture",
+            Self::Prepare => "conversion/crop",
+            Self::Clipboard => "clipboard",
+        }
+    }
+}
+
+/// Per-request measurements. Total includes control overhead between phases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseTimings {
+    pub dispatch: Duration,
+    pub capture: Duration,
+    pub prepare: Duration,
+    pub clipboard: Duration,
+    pub total: Duration,
+}
+
+impl PhaseTimings {
+    pub fn duration(&self, phase: Phase) -> Duration {
+        match phase {
+            Phase::Dispatch => self.dispatch,
+            Phase::Capture => self.capture,
+            Phase::Prepare => self.prepare,
+            Phase::Clipboard => self.clipboard,
+        }
+    }
+
+    fn record(&mut self, phase: Phase, elapsed: Duration) {
+        match phase {
+            Phase::Dispatch => self.dispatch += elapsed,
+            Phase::Capture => self.capture += elapsed,
+            Phase::Prepare => self.prepare += elapsed,
+            Phase::Clipboard => self.clipboard += elapsed,
+        }
+    }
+}
+
+/// Nearest-rank percentiles computed from successful requests only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Percentiles {
+    pub count: usize,
+    pub p50: Duration,
+    pub p95: Duration,
+    pub worst: Duration,
+}
+
+/// Summarize durations without modifying their input order.
+pub fn summarize(samples: &[Duration]) -> Option<Percentiles> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let count = sorted.len();
+    Some(Percentiles {
+        count,
+        p50: sorted[(count - 1) / 2],
+        p95: sorted[count - count / 20 - 1],
+        worst: sorted[count - 1],
+    })
+}
+
+/// Opt-in timing with no clock reads or allocation when disabled.
+///
+/// Pause after the background capture and resume before cropping when timing an
+/// interactive selection. That keeps human selection time out of the total.
+pub struct RequestTimer {
+    started: Option<Instant>,
+    paused: Option<Instant>,
+    excluded: Duration,
+    timings: PhaseTimings,
+}
+
+impl RequestTimer {
+    pub fn new(enabled: bool) -> Self {
+        Self::starting_at(enabled.then(Instant::now))
+    }
+
+    fn starting_at(started: Option<Instant>) -> Self {
+        Self {
+            started,
+            paused: None,
+            excluded: Duration::ZERO,
+            timings: PhaseTimings::default(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.started.is_some()
+    }
+
+    /// Run the same operation and preserve its result, including its error text.
+    pub fn measure<T>(
+        &mut self,
+        phase: Phase,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.is_enabled() {
+            return operation();
+        }
+        let started = Instant::now();
+        let result = operation();
+        self.timings.record(phase, started.elapsed());
+        result
+    }
+
+    pub fn pause(&mut self) {
+        if self.is_enabled() && self.paused.is_none() {
+            self.pause_at(Instant::now());
+        }
+    }
+
+    fn pause_at(&mut self, now: Instant) {
+        if self.is_enabled() && self.paused.is_none() {
+            self.paused = Some(now);
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if self.paused.is_some() {
+            self.resume_at(Instant::now());
+        }
+    }
+
+    fn resume_at(&mut self, now: Instant) {
+        if let Some(paused) = self.paused.take() {
+            self.excluded += now.duration_since(paused);
+        }
+    }
+
+    pub fn finish(self) -> Option<PhaseTimings> {
+        if !self.is_enabled() {
+            return None;
+        }
+        self.finish_at(Instant::now())
+    }
+
+    fn finish_at(mut self, now: Instant) -> Option<PhaseTimings> {
+        let started = self.started?;
+        self.resume_at(now);
+        self.timings.total = now.duration_since(started).saturating_sub(self.excluded);
+        Some(self.timings)
+    }
+}
+
+fn clipboard_image(image: image::RgbaImage) -> arboard::ImageData<'static> {
+    arboard::ImageData {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        bytes: std::borrow::Cow::Owned(image.into_raw()),
+    }
+}
+
+/// Shared native clipboard operation for selection and the latency harness.
+/// Linux clipboard-owner lifetime remains the caller's responsibility.
+pub fn copy_image_to_clipboard(
+    clipboard: &mut arboard::Clipboard,
+    image: image::RgbaImage,
+) -> Result<(), String> {
+    clipboard
+        .set_image(clipboard_image(image))
+        .map_err(|e| format!("Failed to copy to clipboard: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn percentiles_use_nearest_rank_without_reordering_samples() {
+        let samples: Vec<_> = (1..=20).rev().map(Duration::from_millis).collect();
+        let original = samples.clone();
+        let summary = summarize(&samples).unwrap();
+
+        assert_eq!(summary.count, 20);
+        assert_eq!(summary.p50, Duration::from_millis(10));
+        assert_eq!(summary.p95, Duration::from_millis(19));
+        assert_eq!(summary.worst, Duration::from_millis(20));
+        assert_eq!(samples, original);
+    }
+
+    #[test]
+    fn empty_and_single_sample_aggregations_are_defined() {
+        assert_eq!(summarize(&[]), None);
+        let summary = summarize(&[Duration::from_nanos(7)]).unwrap();
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.p50, Duration::from_nanos(7));
+        assert_eq!(summary.p95, summary.p50);
+        assert_eq!(summary.worst, summary.p50);
+    }
+
+    #[test]
+    fn phase_measurements_accumulate_independently() {
+        let mut sample = PhaseTimings::default();
+        sample.record(Phase::Capture, Duration::from_millis(3));
+        sample.record(Phase::Capture, Duration::from_millis(2));
+        sample.record(Phase::Prepare, Duration::from_millis(1));
+
+        assert_eq!(sample.duration(Phase::Capture), Duration::from_millis(5));
+        assert_eq!(sample.duration(Phase::Prepare), Duration::from_millis(1));
+        assert_eq!(sample.duration(Phase::Clipboard), Duration::ZERO);
+    }
+
+    #[test]
+    fn disabled_timing_preserves_operation_order_and_values() {
+        let operations = RefCell::new(Vec::new());
+        let mut timer = RequestTimer::new(false);
+        let value = timer
+            .measure(Phase::Capture, || {
+                operations.borrow_mut().push("capture");
+                Ok(42)
+            })
+            .unwrap();
+        timer
+            .measure(Phase::Clipboard, || {
+                operations.borrow_mut().push("clipboard");
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(value, 42);
+        assert_eq!(*operations.borrow(), ["capture", "clipboard"]);
+        assert!(!timer.is_enabled());
+        assert_eq!(timer.finish(), None);
+    }
+
+    #[test]
+    fn timing_preserves_the_original_operation_error() {
+        for enabled in [false, true] {
+            let mut timer = RequestTimer::new(enabled);
+            let result: Result<(), String> =
+                timer.measure(Phase::Capture, || Err("capture denied".to_string()));
+            assert_eq!(result, Err("capture denied".to_string()));
+        }
+    }
+
+    #[test]
+    fn total_excludes_paused_human_selection_time() {
+        let start = Instant::now();
+        let mut timer = RequestTimer::starting_at(Some(start));
+        timer.pause_at(start + Duration::from_millis(4));
+        timer.pause_at(start + Duration::from_millis(5));
+        timer.resume_at(start + Duration::from_millis(104));
+        timer.resume_at(start + Duration::from_millis(105));
+        let sample = timer.finish_at(start + Duration::from_millis(110)).unwrap();
+
+        assert_eq!(sample.total, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn finishing_while_paused_excludes_the_remaining_wait() {
+        let start = Instant::now();
+        let mut timer = RequestTimer::starting_at(Some(start));
+        timer.pause_at(start + Duration::from_millis(3));
+
+        assert_eq!(
+            timer
+                .finish_at(start + Duration::from_secs(2))
+                .unwrap()
+                .total,
+            Duration::from_millis(3)
+        );
+    }
+
+    #[test]
+    fn clipboard_image_preserves_dimensions_and_owned_pixels() {
+        let pixels = vec![1, 2, 3, 255, 4, 5, 6, 128];
+        let image = image::RgbaImage::from_raw(2, 1, pixels.clone()).unwrap();
+
+        let data = clipboard_image(image);
+
+        assert_eq!((data.width, data.height), (2, 1));
+        assert_eq!(data.bytes.as_ref(), pixels);
+        assert!(matches!(data.bytes, std::borrow::Cow::Owned(_)));
+    }
+}

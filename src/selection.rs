@@ -914,6 +914,14 @@ pub fn pack_rgba_to_softbuffer(rgba: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// Minimum packed-background backing bytes for an overlay image.
+///
+/// Actual allocation is `Vec::capacity() * size_of::<u32>()`; this checked
+/// calculation excludes allocator metadata and platform-owned surface buffers.
+pub fn overlay_packed_cache_bytes(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height)?.checked_mul(size_of::<u32>())
+}
+
 /// Compute the next `softbuffer` surface dimensions, clamping `0` to `1` and
 /// returning `None` when the surface is already at the requested size.
 ///
@@ -2581,7 +2589,8 @@ fn capture_screen_packed_with_origin(
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn capture_screen_packed(screen: &Screen) -> Result<(Vec<u32>, u32, u32), String> {
+/// Capture a monitor with the same packed-pixel path used by the selection overlay.
+pub fn capture_screen_packed(screen: &Screen) -> Result<(Vec<u32>, u32, u32), String> {
     capture_screen_packed_with_origin(screen)
         .map(|(packed, phys_w, phys_h, _)| (packed, phys_w, phys_h))
 }
@@ -2701,6 +2710,11 @@ fn screen_layout_metadata(screen: &Screen) -> (i32, i32, u32, u32, f32, bool) {
 /// window on every screen, allowing the user to start dragging on any monitor.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn capture_monitors_for_selection() -> Result<(Vec<MonitorCapture>, Vec<Screen>, usize), String> {
+    #[cfg(target_os = "linux")]
+    crate::portal::ensure_x11_operation(
+        crate::portal::current_backend(),
+        "Interactive region selection",
+    )?;
     let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
     let screen_infos: Vec<_> = screens.iter().map(screen_layout_metadata).collect();
 
@@ -2725,6 +2739,11 @@ fn capture_monitors_for_selection() -> Result<(Vec<MonitorCapture>, Vec<Screen>,
 #[allow(dead_code)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn capture_screen_at_cursor() -> Result<VirtualDesktopCapture, String> {
+    #[cfg(target_os = "linux")]
+    crate::portal::ensure_x11_operation(
+        crate::portal::current_backend(),
+        "Interactive region selection",
+    )?;
     let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
     if screens.is_empty() {
         return Err("No screens found".to_string());
@@ -7095,6 +7114,19 @@ mod tests {
     }
 
     #[test]
+    fn test_overlay_packed_cache_bytes_matches_4k_backing() {
+        assert_eq!(overlay_packed_cache_bytes(3840, 2160), Some(33_177_600));
+        assert_eq!(overlay_packed_cache_bytes(0, 2160), Some(0));
+        assert_eq!(overlay_packed_cache_bytes(3840, 0), Some(0));
+    }
+
+    #[test]
+    fn test_overlay_packed_cache_bytes_rejects_overflow() {
+        assert_eq!(overlay_packed_cache_bytes(usize::MAX, 2), None);
+        assert_eq!(overlay_packed_cache_bytes(usize::MAX / 4 + 1, 1), None);
+    }
+
+    #[test]
     fn test_overlay_perf_new_for_recording_drops_raw_rgba_buffer() {
         let rgba = vec![10, 20, 30, 255, 40, 50, 60, 255];
         let app = SelectionApp::new_for_recording(rgba, 2, 1, 0, 0);
@@ -7335,6 +7367,65 @@ mod tests {
 
         update_selection_overlay_frame(&mut buf, 2, 2, &[], 2, None, Some((0, 0)), &mut damage);
         assert_eq!(damage, OverlayDamage::default());
+    }
+
+    #[test]
+    fn test_overlay_cache_image_dimension_change_with_invalidation_matches_full_render() {
+        let mut buffer = vec![0; 4 * 3];
+        let mut damage = OverlayDamage::default();
+        for (src_w, src_h) in [(6, 4), (4, 6)] {
+            let packed: Vec<u32> = (0..src_w * src_h)
+                .map(|pixel| pixel as u32 + src_w as u32 * 100)
+                .collect();
+            update_selection_overlay_frame(
+                &mut buffer,
+                4,
+                3,
+                &packed,
+                src_w,
+                None,
+                Some((1, 1)),
+                &mut damage,
+            );
+            let mut expected = vec![0; 4 * 3];
+            render_selection_overlay_frame(&mut expected, 4, 3, &packed, src_w, None, Some((1, 1)));
+            assert_eq!(buffer, expected, "source dimensions {src_w}x{src_h}");
+            // Captures are immutable during selection. Replacing the capture
+            // requires discarding the previous frame's damage, even if the
+            // cursor and surface size have not changed.
+            damage = OverlayDamage::default();
+        }
+    }
+
+    #[test]
+    fn test_overlay_cache_surface_dimension_change_same_area_rebuilds_frame() {
+        let packed: Vec<u32> = (0..8 * 6).collect();
+        let mut buffer = vec![0; 24];
+        let mut damage = OverlayDamage::default();
+        for (width, height) in [(6, 4), (8, 3)] {
+            update_selection_overlay_frame(
+                &mut buffer,
+                width,
+                height,
+                &packed,
+                8,
+                None,
+                Some((2, 2)),
+                &mut damage,
+            );
+            let mut expected = vec![0; 24];
+            render_selection_overlay_frame(
+                &mut expected,
+                width,
+                height,
+                &packed,
+                8,
+                None,
+                Some((2, 2)),
+            );
+            assert_eq!(buffer, expected, "surface dimensions {width}x{height}");
+            assert_eq!(damage.surface_size, Some((width, height)));
+        }
     }
 
     #[cfg(windows)]

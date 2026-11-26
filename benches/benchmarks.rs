@@ -579,6 +579,7 @@ fn bench_format_settings_json(c: &mut Criterion) {
         default_format: "png".to_string(),
         recording_fps: 30,
         auto_start: true,
+        ..Settings::default()
     };
     let verbose = Settings {
         screenshots_dir: PathBuf::from("C:/Users/example/OneDrive - Company/Pictures/RustShot"),
@@ -588,6 +589,7 @@ fn bench_format_settings_json(c: &mut Criterion) {
         default_format: "bmp".to_string(),
         recording_fps: 144,
         auto_start: false,
+        ..Settings::default()
     };
     let mut group = c.benchmark_group("format_settings_json");
     group.bench_function("default_like", |b| {
@@ -1877,6 +1879,94 @@ fn bench_overlay_frame_update(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_overlay_4k_budget(c: &mut Criterion) {
+    let mut group = c.benchmark_group("overlay_4k_budget");
+    // Source and surface can differ after monitor DPI/window-size rounding.
+    for (name, src_w, src_h, width, height) in [
+        ("4k", 3840usize, 2160usize, 3840usize, 2160usize),
+        ("mixed_dpi_125pct", 3840, 2160, 3072, 1728),
+        ("surface_resized", 3840, 2160, 3840, 1800),
+    ] {
+        let rgba = vec![0x99; src_w * src_h * 4];
+        let packed = selection::pack_rgba_to_softbuffer(&rgba);
+        let mut buffer = vec![0; width * height];
+        for (primitive, start) in [("crosshair", None), ("drag", Some((100, 100)))] {
+            let mut damage = selection::OverlayDamage::default();
+            selection::update_selection_overlay_frame(
+                &mut buffer,
+                width,
+                height,
+                &packed,
+                src_w,
+                start,
+                Some((width as i32 - 100, height as i32 - 100)),
+                &mut damage,
+            );
+            let mut toggle = false;
+            group.bench_function(format!("{primitive}_{name}"), |b| {
+                b.iter(|| {
+                    toggle = !toggle;
+                    let offset = i32::from(toggle);
+                    selection::update_selection_overlay_frame(
+                        black_box(&mut buffer),
+                        black_box(width),
+                        black_box(height),
+                        black_box(&packed),
+                        black_box(src_w),
+                        black_box(start),
+                        black_box(Some((
+                            width as i32 - 100 + offset,
+                            height as i32 - 100 + offset,
+                        ))),
+                        black_box(&mut damage),
+                    );
+                });
+            });
+        }
+        group.bench_function(format!("cache_rebuild_{name}"), |b| {
+            b.iter(|| {
+                let rebuilt = selection::pack_rgba_to_softbuffer(black_box(&rgba));
+                // New captures invalidate damage even if dimensions are equal.
+                let mut damage = selection::OverlayDamage::default();
+                selection::update_selection_overlay_frame(
+                    black_box(&mut buffer),
+                    black_box(width),
+                    black_box(height),
+                    black_box(&rebuilt),
+                    black_box(src_w),
+                    black_box(None),
+                    black_box(Some((width as i32 / 2, height as i32 / 2))),
+                    black_box(&mut damage),
+                );
+            });
+        });
+    }
+
+    // Reuse one allocation while alternating between two surface dimensions;
+    // the damage cache must recognize the new shape and copy the background.
+    let packed = vec![0x0033_6699; 3840 * 2160];
+    let mut buffer = vec![0; packed.len()];
+    let mut damage = selection::OverlayDamage::default();
+    let mut toggle = false;
+    group.bench_function("surface_dimension_change_4k", |b| {
+        b.iter(|| {
+            toggle = !toggle;
+            let height = if toggle { 2160 } else { 1800 };
+            selection::update_selection_overlay_frame(
+                black_box(&mut buffer[..3840 * height]),
+                black_box(3840),
+                black_box(height),
+                black_box(&packed),
+                black_box(3840),
+                black_box(None),
+                black_box(Some((1920, 900))),
+                black_box(&mut damage),
+            );
+        });
+    });
+    group.finish();
+}
+
 fn bench_crop_packed_region(c: &mut Criterion) {
     let mut group = c.benchmark_group("crop_packed_region");
     let w = 1920u32;
@@ -2435,6 +2525,7 @@ criterion_group!(
     bench_overlay_frame_update,
     bench_overlay_workloads,
     bench_overlay_redraw_scheduling,
+    bench_overlay_4k_budget,
     bench_render_selection_overlay_frame,
     bench_pack_rgba_to_softbuffer,
     bench_overlay_present_damage_rects,

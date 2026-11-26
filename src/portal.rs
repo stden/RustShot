@@ -77,6 +77,16 @@ pub fn current_backend() -> CaptureBackend {
     backend_for_session(session_type.as_deref(), wayland_display.as_deref())
 }
 
+/// Reject operations that require direct access to the X11 monitor layout.
+pub fn ensure_x11_operation(backend: CaptureBackend, operation: &str) -> Result<(), String> {
+    if backend == CaptureBackend::X11 {
+        return Ok(());
+    }
+    Err(format!(
+        "{operation} is not available on Wayland. Use --cli without --screen or --window for a full-desktop portal screenshot, or use an X11 session."
+    ))
+}
+
 /// Reject a single-screen request, which the whole-desktop portal cannot honour.
 pub fn ensure_full_desktop(screen_index: Option<usize>) -> Result<(), String> {
     match screen_index {
@@ -243,6 +253,21 @@ fn wait_for_response(connection: &Connection, slot: &AnswerSlot) -> Result<Answe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x11_only_operations_fail_before_enumeration_on_wayland() {
+        for operation in ["Interactive region selection", "Screen listing"] {
+            let error = ensure_x11_operation(CaptureBackend::WaylandPortal, operation).unwrap_err();
+            assert!(error.contains(operation), "{error}");
+            assert!(error.contains("Wayland"), "{error}");
+            assert!(error.contains("--cli"), "{error}");
+        }
+    }
+
+    #[test]
+    fn x11_only_operations_preserve_the_x11_path() {
+        assert!(ensure_x11_operation(CaptureBackend::X11, "Screen listing").is_ok());
+    }
 
     #[test]
     fn backend_wayland_session_type_selects_portal() {

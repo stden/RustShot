@@ -29,7 +29,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 // The library owns the shared modules, so their unit tests compile and run once.
-use rustshot::{capture, cli, record, selection, settings, tray};
+use rustshot::{capture, cli, hotkeys, record, selection, settings, tray};
 
 mod child_process;
 mod clipboard;
@@ -125,7 +125,9 @@ fn remove_autorun_in_key(subkey_str: &str, value_str: &str) {
 
 use arboard::Clipboard;
 use clap::{Parser, ValueEnum};
-use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+#[cfg(test)]
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use log::{debug, error, info};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -198,10 +200,9 @@ impl From<CliFormat> for capture::Format {
 /// spawned child processes (selection overlay, recording session).
 struct RustShotApp {
     _tray: Option<tray_icon::TrayIcon>,
-    _hotkey_manager: GlobalHotKeyManager,
-    hotkey_id: u32,
-    window_hotkey_id: u32,
-    record_hotkey_id: u32,
+    hotkey_manager: GlobalHotKeyManager,
+    hotkeys: hotkeys::HotkeyController,
+    next_settings_check: std::time::Instant,
     children: child_process::ChildProcesses,
     #[cfg(target_os = "linux")]
     selection_images: std::sync::mpsc::Receiver<selection_clipboard::ImageResult>,
@@ -210,6 +211,7 @@ struct RustShotApp {
     clipboard: Option<Clipboard>,
 }
 
+#[cfg(test)]
 fn register_hotkey_with<F, E>(register: F, hotkey: HotKey, description: &str) -> Result<u32, String>
 where
     F: FnOnce(HotKey) -> Result<(), E>,
@@ -220,38 +222,34 @@ where
     Ok(hotkey_id)
 }
 
+fn report_hotkey_error(message: &str) {
+    error!("{message}");
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let message = settings::wide(message);
+        let title = settings::wide("RustShot shortcuts");
+        // SAFETY: The UTF-16 buffers remain alive until the modal call returns.
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(message.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("RustShot shortcuts: {message}");
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 impl RustShotApp {
     fn new() -> Result<Self, String> {
-        use global_hotkey::hotkey::Modifiers;
-
-        // Register PrintScreen hotkey
         let manager = GlobalHotKeyManager::new()
             .map_err(|e| format!("Failed to create hotkey manager: {e}"))?;
-        let hotkey = HotKey::new(None, global_hotkey::hotkey::Code::PrintScreen);
-        let hotkey_id =
-            register_hotkey_with(|hotkey| manager.register(hotkey), hotkey, "PrintScreen")?;
-
-        // Register Alt+PrintScreen for active window capture
-        let window_hotkey = HotKey::new(
-            Some(Modifiers::ALT),
-            global_hotkey::hotkey::Code::PrintScreen,
-        );
-        let window_hotkey_id = register_hotkey_with(
-            |hotkey| manager.register(hotkey),
-            window_hotkey,
-            "Alt+PrintScreen",
-        )?;
-
-        let record_hotkey = HotKey::new(
-            Some(Modifiers::CONTROL | Modifiers::SHIFT),
-            global_hotkey::hotkey::Code::KeyR,
-        );
-        let record_hotkey_id = register_hotkey_with(
-            |hotkey| manager.register(hotkey),
-            record_hotkey,
-            "Ctrl+Shift+R",
-        )?;
+        let hotkeys = hotkeys::HotkeyController::new(settings::load_settings().hotkeys, &manager)?;
 
         info!("Hotkeys registered");
 
@@ -260,10 +258,9 @@ impl RustShotApp {
 
         Ok(Self {
             _tray: None,
-            _hotkey_manager: manager,
-            hotkey_id,
-            window_hotkey_id,
-            record_hotkey_id,
+            hotkey_manager: manager,
+            hotkeys,
+            next_settings_check: std::time::Instant::now(),
             children: child_process::ChildProcesses::default(),
             #[cfg(target_os = "linux")]
             selection_images,
@@ -271,6 +268,30 @@ impl RustShotApp {
             selection_image_sender,
             clipboard: None,
         })
+    }
+
+    fn refresh_hotkeys(&mut self) {
+        let now = std::time::Instant::now();
+        if now < self.next_settings_check {
+            return;
+        }
+        self.next_settings_check = now + std::time::Duration::from_millis(500);
+        let mut saved = settings::load_settings();
+        match self
+            .hotkeys
+            .update(saved.hotkeys.clone(), &self.hotkey_manager)
+        {
+            Ok(true) => info!("Saved shortcuts applied"),
+            Ok(false) => {}
+            Err(error) => {
+                saved.hotkeys = self.hotkeys.bindings().clone();
+                let message = match settings::save_settings(&saved) {
+                    Ok(()) => format!("{error}\n\nThe previous shortcuts were restored in Settings."),
+                    Err(save_error) => format!("{error}\n\nCould not restore Settings: {save_error}. Edit the shortcuts in Settings and save again."),
+                };
+                report_hotkey_error(&message);
+            }
+        }
     }
 
     fn handle_window_capture(&mut self) {
@@ -665,7 +686,7 @@ where
     // 3. compute the effective capture format
     // 4. dispatch to the requested capture backend
     if args.list {
-        return Ok(format_screen_list_output(capture::list_screens()));
+        return capture::list_screens_checked().map(format_screen_list_output);
     }
 
     if !format_explicit {
@@ -731,6 +752,7 @@ impl ApplicationHandler for RustShotApp {
     fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.refresh_hotkeys();
         #[cfg(target_os = "linux")]
         {
             linux_desktop::service_events();
@@ -738,13 +760,13 @@ impl ApplicationHandler for RustShotApp {
         }
         // Handle hotkey events
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.id == self.hotkey_id && event.state == HotKeyState::Pressed {
+            if event.id == self.hotkeys.keys().0[0].id() && event.state == HotKeyState::Pressed {
                 self.handle_capture();
             }
-            if event.id == self.window_hotkey_id && event.state == HotKeyState::Pressed {
+            if event.id == self.hotkeys.keys().0[1].id() && event.state == HotKeyState::Pressed {
                 self.handle_window_capture();
             }
-            if event.id == self.record_hotkey_id && event.state == HotKeyState::Pressed {
+            if event.id == self.hotkeys.keys().0[2].id() && event.state == HotKeyState::Pressed {
                 self.handle_recording_toggle();
             }
         }
@@ -771,9 +793,13 @@ impl ApplicationHandler for RustShotApp {
                 }
             }
         }
-        #[cfg(target_os = "linux")]
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            std::time::Instant::now() + std::time::Duration::from_millis(40),
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(if cfg!(target_os = "linux") {
+                    40
+                } else {
+                    250
+                }),
         ));
     }
 }
@@ -918,15 +944,14 @@ fn run_selection() {
 
         let mut clipboard =
             Clipboard::new().map_err(|e| format!("Failed to access clipboard: {}", e))?;
-        let img_data = arboard::ImageData {
-            width: cropped.width() as usize,
-            height: cropped.height() as usize,
-            bytes: std::borrow::Cow::Owned(cropped.into_raw()),
-        };
-
         #[cfg(target_os = "linux")]
         {
             use arboard::SetExtLinux;
+            let img_data = arboard::ImageData {
+                width: cropped.width() as usize,
+                height: cropped.height() as usize,
+                bytes: std::borrow::Cow::Owned(cropped.into_raw()),
+            };
             clipboard
                 .set()
                 .wait()
@@ -934,9 +959,7 @@ fn run_selection() {
                 .map_err(|e| format!("Failed to copy to clipboard: {e}"))?;
         }
         #[cfg(not(target_os = "linux"))]
-        clipboard
-            .set_image(img_data)
-            .map_err(|e| format!("Failed to copy to clipboard: {}", e))?;
+        rustshot::latency::copy_image_to_clipboard(&mut clipboard, cropped)?;
         Ok(())
     }) {
         Ok(()) => {}
