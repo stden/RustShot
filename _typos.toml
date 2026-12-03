@@ -1,0 +1,3 @@
+# Preserve upstream spelling in the licensed compatibility sources.
+[files]
+extend-exclude = ["patches/screenshots/src/**"]
