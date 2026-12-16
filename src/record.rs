@@ -963,7 +963,8 @@ unsafe fn wmf_record(
         let frame_duration_hns = frame_duration_hns(fps);
         let frame_interval = Duration::from_secs(1) / fps;
 
-        let gdi_capturer = GdiRegionCapturer::new(screen.display_info.raw_handle.0, region).ok();
+        let gdi_capturer =
+            GdiRegionCapturer::new(screen.display_info.raw_handle.0 as isize, region).ok();
         let mut frame_index = 0i64;
         let frame_bytes = (width as usize) * (height as usize) * 4;
         let mut scratch_bgra = Vec::new();
@@ -3740,9 +3741,11 @@ mod tests {
 
         // 1. Direct GdiRegionCapturer test: exact dimensions & padded dimensions
         unsafe {
-            let exact_capturer =
-                GdiRegionCapturer::new(screen.display_info.raw_handle.0, test_region(0, 0, 64, 64))
-                    .unwrap();
+            let exact_capturer = GdiRegionCapturer::new(
+                screen.display_info.raw_handle.0 as isize,
+                test_region(0, 0, 64, 64),
+            )
+            .unwrap();
             let mut dst = vec![0u8; 64 * 64 * 4];
             let mut scratch = Vec::new();
             if exact_capturer
@@ -3752,9 +3755,11 @@ mod tests {
                 assert!(scratch.is_empty());
             }
 
-            let padded_capturer =
-                GdiRegionCapturer::new(screen.display_info.raw_handle.0, test_region(0, 0, 60, 60))
-                    .unwrap();
+            let padded_capturer = GdiRegionCapturer::new(
+                screen.display_info.raw_handle.0 as isize,
+                test_region(0, 0, 60, 60),
+            )
+            .unwrap();
             if padded_capturer
                 .capture_into(&mut dst, 64, 64, &mut scratch)
                 .is_ok()

@@ -2566,7 +2566,7 @@ fn capture_screen_packed_with_origin(
 ) -> Result<PackedScreenCaptureWithOrigin, String> {
     #[cfg(windows)]
     if let Ok((packed, phys_w, phys_h, origin)) =
-        capture_screen_packed_with_origin_win32(screen.display_info.raw_handle.0)
+        capture_screen_packed_with_origin_win32(screen.display_info.raw_handle.0 as isize)
     {
         return Ok((packed, phys_w, phys_h, Some(origin)));
     }
@@ -8241,7 +8241,7 @@ mod tests {
         #[cfg(windows)]
         {
             let (win_packed, ww, wh) =
-                capture_screen_packed_win32(first.display_info.raw_handle.0).unwrap();
+                capture_screen_packed_win32(first.display_info.raw_handle.0 as isize).unwrap();
             assert_eq!(win_packed.len(), (ww as usize) * (wh as usize));
         }
 

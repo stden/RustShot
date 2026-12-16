@@ -11,8 +11,8 @@ fn primary_screen() -> screenshots::Screen {
     screens
         .iter()
         .find(|screen| screen.display_info.is_primary)
-        .copied()
-        .unwrap_or(screens[0])
+        .cloned()
+        .unwrap_or_else(|| screens[0].clone())
 }
 
 #[cfg(windows)]
@@ -1273,8 +1273,8 @@ fn manual_capture_screenshot_matches_primary_screen_dimensions() {
     let screen = screens
         .iter()
         .find(|screen| screen.display_info.is_primary)
-        .copied()
-        .unwrap_or(screens[0]);
+        .cloned()
+        .unwrap_or_else(|| screens[0].clone());
     let reference = screen
         .capture()
         .expect("direct screen capture should succeed for reference dimensions");

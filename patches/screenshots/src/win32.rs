@@ -6,14 +6,14 @@ use image::RgbaImage;
 use std::{mem, ops::Deref, ptr};
 use widestring::U16CString;
 use windows::{
-    core::PCWSTR,
+    core::{BOOL, PCWSTR},
     Win32::{
-        Foundation::{BOOL, LPARAM, RECT},
+        Foundation::{LPARAM, RECT},
         Graphics::Gdi::{
             CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DeleteDC, DeleteObject,
             EnumDisplayMonitors, GetDIBits, GetMonitorInfoW, GetObjectW, SelectObject,
             SetStretchBltMode, StretchBlt, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
-            HBITMAP, HDC, HMONITOR, MONITORINFOEXW, RGBQUAD, SRCCOPY, STRETCH_HALFTONE,
+            HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, RGBQUAD, SRCCOPY, STRETCH_HALFTONE,
         },
     },
 };
@@ -33,7 +33,7 @@ macro_rules! drop_box {
 
         impl Drop for DropBox {
             fn drop(&mut self) {
-                $drop(self.0);
+                let _ = $drop(self.0);
             }
         }
 
@@ -57,7 +57,7 @@ fn get_monitor_info_exw_from_id(id: u32) -> Result<MONITORINFOEXW> {
 
     unsafe {
         EnumDisplayMonitors(
-            HDC::default(),
+            None,
             None,
             Some(monitor_enum_proc),
             LPARAM(monitor_info_exws as isize),
@@ -119,18 +119,18 @@ fn capture(display_id: u32, x: i32, y: i32, width: i32, height: i32) -> Result<R
 
     let compatible_dc_drop_box = drop_box!(
         HDC,
-        unsafe { CreateCompatibleDC(*dcw_drop_box) },
+        unsafe { CreateCompatibleDC(Some(*dcw_drop_box)) },
         |compatible_dc| unsafe { DeleteDC(compatible_dc) }
     );
 
     let h_bitmap_drop_box = drop_box!(
         HBITMAP,
         unsafe { CreateCompatibleBitmap(*dcw_drop_box, width, height) },
-        |h_bitmap| unsafe { DeleteObject(h_bitmap) }
+        |h_bitmap| unsafe { DeleteObject(HGDIOBJ::from(h_bitmap)) }
     );
 
     unsafe {
-        SelectObject(*compatible_dc_drop_box, *h_bitmap_drop_box);
+        SelectObject(*compatible_dc_drop_box, HGDIOBJ::from(*h_bitmap_drop_box));
         SetStretchBltMode(*dcw_drop_box, STRETCH_HALFTONE);
     };
 
@@ -141,7 +141,7 @@ fn capture(display_id: u32, x: i32, y: i32, width: i32, height: i32) -> Result<R
             0,
             width,
             height,
-            *dcw_drop_box,
+            Some(*dcw_drop_box),
             x,
             y,
             width,
@@ -193,7 +193,7 @@ fn capture(display_id: u32, x: i32, y: i32, width: i32, height: i32) -> Result<R
     unsafe {
         // Get the BITMAP from the HBITMAP.
         GetObjectW(
-            *h_bitmap_drop_box,
+            HGDIOBJ::from(*h_bitmap_drop_box),
             mem::size_of::<BITMAP>() as i32,
             Some(bitmap_ptr),
         );
