@@ -82,9 +82,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      # quick-xml 0.28.2 is pulled in transitively; we cannot upgrade it
-      # directly. Ignore those two advisories until upstream crates update.
-      - run: cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+      - run: cargo audit
 
   machete:
     name: Unused dependencies

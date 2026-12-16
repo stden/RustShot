@@ -121,7 +121,7 @@ coverage:
   timeout: 60 minutes
   script:
     - DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libssl-dev
-    - cargo install cargo-tarpaulin --locked --version 0.37.6
+    - cargo install cargo-tarpaulin --locked --version 0.38.1
     - cargo tarpaulin --engine llvm --out Xml --skip-clean --fail-under 40
   coverage: '/^\d+\.\d+% coverage/'
   artifacts:

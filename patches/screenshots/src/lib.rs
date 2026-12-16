@@ -23,7 +23,7 @@ mod linux;
 use linux::*;
 
 /// This struct represents a screen capturer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Screen {
     pub display_info: DisplayInfo,
 }
@@ -34,7 +34,7 @@ impl Screen {
     /// [display_info]:  https://docs.rs/display-info/latest/display_info/struct.DisplayInfo.html
     pub fn new(display_info: &DisplayInfo) -> Self {
         Screen {
-            display_info: *display_info,
+            display_info: display_info.clone(),
         }
     }
 
@@ -57,7 +57,7 @@ impl Screen {
 
     /// Captures a screenshot of the designated area of the screen.
     pub fn capture_area(&self, x: i32, y: i32, width: u32, height: u32) -> Result<RgbaImage> {
-        let display_info = self.display_info;
+        let display_info = self.display_info.clone();
         let screen_x2 = display_info.x + display_info.width as i32;
         let screen_y2 = display_info.y + display_info.height as i32;
 
@@ -106,7 +106,7 @@ impl Screen {
         width: u32,
         height: u32,
     ) -> Result<RgbaImage> {
-        let display_info = self.display_info;
+        let display_info = self.display_info.clone();
         capture_screen_area_ignore_sf(&display_info, x, y, width, height)
     }
 }

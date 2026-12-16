@@ -1,11 +1,9 @@
 # GitLab CI trust boundaries
 
 Rust jobs use the Docker Official Image
-`rust:1.100.0-slim-trixie@sha256:6f14b2b4b278ec0d50aa1d69541c304ce0f95e0f6268487aa9924af1c2e9aebe`.
-The digest is an upstream multi-platform manifest, verified against the Docker
-Registry API on 2026-10-16: the `Docker-Content-Digest` response header and the
-SHA-256 of the downloaded manifest matched. Updating Rust requires reviewing and
-updating this digest in `.gitlab-ci.yml` and `Dockerfile.ci`.
+`rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578`.
+The same tag and digest are pinned in `.gitlab-ci.yml` and `Dockerfile.ci`.
+Updating Rust requires reviewing and updating this digest in both files.
 
 Before Cargo runs, `ci/rust-job-env.sh` creates new directories under `/tmp` for
 `CARGO_HOME` and `CARGO_TARGET_DIR`, and clears `RUSTC_WRAPPER`. This overrides the
@@ -17,7 +15,7 @@ fallbacks to the default branch.
 
 The jobs install GTK/X11 development libraries from Debian's signed repositories.
 Formatting and Clippy install their components with rustup. Coverage adds OpenSSL
-development headers and installs the exact `cargo-tarpaulin` 0.37.5 crate release
+development headers and installs the exact `cargo-tarpaulin` 0.38.1 crate release
 with `--locked` into its private Cargo home. These steps cost download and
 compilation time; Rust and coverage timeouts account for the removal of shared
 caches. No new CI variables or registry protection settings are needed for the

@@ -8,7 +8,8 @@ use dbus::{
     message::{MatchRule, SignalArgs},
 };
 use image::RgbaImage;
-use libwayshot::{CaptureRegion, WayshotConnection};
+use libwayshot::region::{LogicalRegion, Position, Region, Size};
+use libwayshot::WayshotConnection;
 use percent_encoding::percent_decode;
 use std::{
     collections::HashMap,
@@ -175,15 +176,21 @@ fn wlr_screenshot(
     height: i32,
 ) -> Result<RgbaImage> {
     let wayshot_connection = WayshotConnection::new()?;
-    let capture_region = CaptureRegion {
-        x_coordinate,
-        y_coordinate,
-        width,
-        height,
+    let width = u32::try_from(width).map_err(|_| anyhow!("Invalid capture width"))?;
+    let height = u32::try_from(height).map_err(|_| anyhow!("Invalid capture height"))?;
+    let capture_region = LogicalRegion {
+        inner: Region {
+            position: Position {
+                x: x_coordinate,
+                y: y_coordinate,
+            },
+            size: Size { width, height },
+        },
     };
-    let rgba_image = wayshot_connection.screenshot(capture_region, false)?;
 
-    Ok(rgba_image)
+    Ok(wayshot_connection
+        .screenshot(capture_region, false)?
+        .to_rgba8())
 }
 
 // TODO: 失败后尝试删除文件

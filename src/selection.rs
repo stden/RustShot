@@ -2711,7 +2711,10 @@ fn capture_monitors_for_selection() -> Result<(Vec<MonitorCapture>, Vec<Screen>,
         |idx| capture_screen_packed_with_origin(&screens[idx]),
     )?;
 
-    let kept_screens = kept_indices.into_iter().map(|idx| screens[idx]).collect();
+    let kept_screens = kept_indices
+        .into_iter()
+        .map(|idx| screens[idx].clone())
+        .collect();
     Ok((monitor_captures, kept_screens, initial_active))
 }
 
@@ -2737,7 +2740,7 @@ fn capture_screen_at_cursor() -> Result<VirtualDesktopCapture, String> {
     )
     .ok_or_else(|| "No screens found".to_string())?;
 
-    let screen = screens[screen_index];
+    let screen = screens[screen_index].clone();
     let info = &screen.display_info;
 
     let (packed_background, phys_w, phys_h) = capture_screen_packed(&screen)?;
@@ -2797,7 +2800,7 @@ fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
     }
 
     let mut captures = Vec::new();
-    for &screen in &screens {
+    for screen in screens {
         let img = screen
             .capture()
             .map_err(|e| format!("Failed to capture screen: {}", e))?;

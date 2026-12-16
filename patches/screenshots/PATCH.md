@@ -5,9 +5,16 @@ Upstream commit: `85fcbf132bda5c6102c55b5856e12512725fcdad` in
 <https://github.com/nashaofu/xcap/tree/screenshots>.
 The upstream Apache-2.0 license, package metadata and platform sources remain intact.
 
-The only code changes specify the unit return type for two Wayland DBus calls.
-This preserves the previous type inference when Rust 1.100 changes never-type fallback.
-Remove the path override when a compatible upstream release fixes these calls,
+The code changes keep this checkout compiling with current dependencies:
+
+- Two Wayland DBus calls name the unit return type so Rust 1.100 never-type
+  fallback still compiles.
+- `Screen` is `Clone` because `display-info` 0.5's `DisplayInfo` is no longer `Copy`.
+- The wlroots fallback uses `libwayshot` 0.10's `LogicalRegion` and converts the
+  returned `DynamicImage` to `RgbaImage`. Default features stay off so the
+  fallback does not link libgbm.
+
+Remove the path override when a compatible upstream release includes these fixes,
 or when the application moves to the maintained capture backend.
 
 The CI image installs tools only. CI and release builds use the repository checkout,

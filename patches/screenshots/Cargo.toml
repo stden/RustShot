@@ -60,6 +60,7 @@ features = ["vendored"]
 
 [target."cfg(target_os=\"linux\")".dependencies.libwayshot]
 version = "0.10"
+default-features = false
 
 [target."cfg(target_os=\"linux\")".dependencies.xcb]
 version = "1.7"

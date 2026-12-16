@@ -1621,7 +1621,7 @@ fn bench_recording_stages(c: &mut Criterion) {
     match capture::benchmark_first_screen_from_result(benchmark_screens()) {
         Ok(screen) => match screen.capture() {
             Ok(captured) => {
-                let info = screen.display_info;
+                let info = screen.display_info.clone();
                 // Use a region that's a subset of the screen
                 let region_w = (info.width / 2).min(800);
                 let region_h = (info.height / 2).min(600);
