@@ -1,20 +1,15 @@
 use crate::image_utils::bgra_to_rgba_image;
 use anyhow::{anyhow, Result};
 use display_info::DisplayInfo;
-use fxhash::hash32;
 use image::RgbaImage;
 use std::{mem, ops::Deref, ptr};
-use widestring::U16CString;
 use windows::{
-    core::{BOOL, PCWSTR},
-    Win32::{
-        Foundation::{LPARAM, RECT},
-        Graphics::Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DeleteDC, DeleteObject,
-            EnumDisplayMonitors, GetDIBits, GetMonitorInfoW, GetObjectW, SelectObject,
-            SetStretchBltMode, StretchBlt, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
-            HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, RGBQUAD, SRCCOPY, STRETCH_HALFTONE,
-        },
+    core::PCWSTR,
+    Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DeleteDC, DeleteObject, GetDIBits,
+        GetMonitorInfoW, GetObjectW, SelectObject, SetStretchBltMode, StretchBlt, BITMAP,
+        BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+        MONITORINFOEXW, RGBQUAD, SRCCOPY, STRETCH_HALFTONE,
     },
 };
 
@@ -52,54 +47,13 @@ fn get_monitor_info_exw(h_monitor: HMONITOR) -> Result<MONITORINFOEXW> {
     Ok(monitor_info_exw)
 }
 
-fn get_monitor_info_exw_from_id(id: u32) -> Result<MONITORINFOEXW> {
-    let monitor_info_exws: *mut Vec<MONITORINFOEXW> = Box::into_raw(Box::default());
-
-    unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(monitor_enum_proc),
-            LPARAM(monitor_info_exws as isize),
-        )
-        .ok()?;
-    };
-
-    let monitor_info_exws_borrow = unsafe { &Box::from_raw(monitor_info_exws) };
-
-    let monitor_info_exw = monitor_info_exws_borrow
-        .iter()
-        .find(|&&monitor_info_exw| {
-            let sz_device_ptr = monitor_info_exw.szDevice.as_ptr();
-            let sz_device_string =
-                unsafe { U16CString::from_ptr_str(sz_device_ptr).to_string_lossy() };
-            hash32(sz_device_string.as_bytes()) == id
-        })
-        .ok_or_else(|| anyhow!("Can't find a display by id {id}"))?;
-
-    Ok(*monitor_info_exw)
+// display-info 0.5 keeps the HMONITOR handle in `raw_handle`; its `id` is only a truncated copy.
+fn monitor_handle(display_info: &DisplayInfo) -> HMONITOR {
+    HMONITOR(display_info.raw_handle.0)
 }
 
-extern "system" fn monitor_enum_proc(
-    h_monitor: HMONITOR,
-    _: HDC,
-    _: *mut RECT,
-    state: LPARAM,
-) -> BOOL {
-    let box_monitor_info_exw = unsafe { Box::from_raw(state.0 as *mut Vec<MONITORINFOEXW>) };
-    let state = Box::leak(box_monitor_info_exw);
-
-    match get_monitor_info_exw(h_monitor) {
-        Ok(monitor_info_exw) => {
-            state.push(monitor_info_exw);
-            BOOL::from(true)
-        }
-        Err(_) => BOOL::from(false),
-    }
-}
-
-fn capture(display_id: u32, x: i32, y: i32, width: i32, height: i32) -> Result<RgbaImage> {
-    let monitor_info_exw = get_monitor_info_exw_from_id(display_id)?;
+fn capture(h_monitor: HMONITOR, x: i32, y: i32, width: i32, height: i32) -> Result<RgbaImage> {
+    let monitor_info_exw = get_monitor_info_exw(h_monitor)?;
 
     let sz_device = monitor_info_exw.szDevice;
     let sz_device_ptr = sz_device.as_ptr();
@@ -218,7 +172,7 @@ pub fn capture_screen(display_info: &DisplayInfo) -> Result<RgbaImage> {
     let width = ((display_info.width as f32) * display_info.scale_factor) as i32;
     let height = ((display_info.height as f32) * display_info.scale_factor) as i32;
 
-    capture(display_info.id, 0, 0, width, height)
+    capture(monitor_handle(display_info), 0, 0, width, height)
 }
 
 pub fn capture_screen_area(
@@ -233,7 +187,13 @@ pub fn capture_screen_area(
     let area_width = ((width as f32) * display_info.scale_factor) as i32;
     let area_height = ((height as f32) * display_info.scale_factor) as i32;
 
-    capture(display_info.id, area_x, area_y, area_width, area_height)
+    capture(
+        monitor_handle(display_info),
+        area_x,
+        area_y,
+        area_width,
+        area_height,
+    )
 }
 
 pub fn capture_screen_area_ignore_sf(
@@ -243,5 +203,11 @@ pub fn capture_screen_area_ignore_sf(
     width: u32,
     height: u32,
 ) -> Result<RgbaImage> {
-    capture(display_info.id, x, y, width as i32, height as i32)
+    capture(
+        monitor_handle(display_info),
+        x,
+        y,
+        width as i32,
+        height as i32,
+    )
 }
