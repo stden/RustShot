@@ -8348,6 +8348,17 @@ mod tests {
         assert!(vd_cap.width > 0 && vd_cap.height > 0);
     }
 
+    // Regression: display-info 0.5 ids are HMONITOR values; every enumerated screen must capture.
+    #[cfg(windows)]
+    #[test]
+    fn test_every_enumerated_screen_captures_by_display_id() {
+        let screens = Screen::all().expect("screens should enumerate");
+        assert!(!screens.is_empty(), "Windows test runner has no display");
+        for screen in screens {
+            screen.capture().unwrap();
+        }
+    }
+
     #[test]
     fn selection_pure_logic_remaining_branches_are_covered() {
         // 1. fallback_physical_x & fallback_physical_y: closer reference precedes farther reference
