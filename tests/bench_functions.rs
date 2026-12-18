@@ -38,6 +38,23 @@ fn assert_file_looks_like_mp4(path: &Path) {
 // capture module
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
+#[test]
+fn windows_capture_uses_native_monitor_handle_for_screen_and_regions() {
+    let mut screen = primary_screen();
+    // The public ID is opaque. Changing it must not affect the native monitor.
+    screen.display_info.id = 0;
+    let full = screen.capture().expect("capture the primary monitor");
+    assert!(full.width() > 0 && full.height() > 0);
+
+    let scaled = screen.capture_area(0, 0, 8, 8).expect("capture a region");
+    assert!(scaled.width() > 0 && scaled.height() > 0);
+    let raw = screen
+        .capture_area_ignore_area_check(0, 0, 8, 8)
+        .expect("capture a physical region");
+    assert_eq!(raw.dimensions(), (8, 8));
+}
+
 #[test]
 fn bgra_to_rgba_swaps_channels_correctly() {
     // BGRA: B=1, G=2, R=3, A=4

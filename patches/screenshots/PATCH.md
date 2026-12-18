@@ -10,6 +10,8 @@ The code changes keep this checkout compiling with current dependencies:
 - Two Wayland DBus calls name the unit return type so Rust 1.100 never-type
   fallback still compiles.
 - `Screen` is `Clone` because `display-info` 0.5's `DisplayInfo` is no longer `Copy`.
+- Windows capture uses the native `HMONITOR` from `DisplayInfo::raw_handle`.
+  The display ID in `display-info` 0.5 no longer matches a device-name hash.
 - The wlroots fallback uses `libwayshot` 0.10's `LogicalRegion` and converts the
   returned `DynamicImage` to `RgbaImage`. Default features stay off so the
   fallback does not link libgbm.

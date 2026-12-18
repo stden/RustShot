@@ -41,12 +41,6 @@ version = "2.3"
 [target."cfg(target_os = \"macos\")".dependencies.core-graphics]
 version = "0.25"
 
-[target."cfg(target_os = \"windows\")".dependencies.fxhash]
-version = "0.2"
-
-[target."cfg(target_os = \"windows\")".dependencies.widestring]
-version = "1.2"
-
 [target."cfg(target_os = \"windows\")".dependencies.windows]
 version = "0.101"
 features = [

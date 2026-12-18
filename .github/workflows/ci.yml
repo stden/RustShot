@@ -139,7 +139,8 @@ jobs:
             libgdk-pixbuf-2.0-dev \
             libcairo2-dev \
             libpango1.0-dev \
-            libayatana-appindicator3-dev
+            libayatana-appindicator3-dev \
+            xvfb
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
@@ -147,7 +148,7 @@ jobs:
         with:
           tool: cargo-mutants
       - name: Run mutation testing
-        run: cargo mutants --timeout 60 --jobs 4 --no-shuffle
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo mutants --timeout 60 --jobs 4 --no-shuffle
 
   check-macos:
     name: Check (macOS)
@@ -167,6 +168,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
+      - name: Install FFmpeg for recording verification
+        run: choco install ffmpeg --yes --no-progress
+      - run: ffprobe -version
       - run: cargo test
 
   test-linux:
