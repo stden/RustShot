@@ -1,15 +1,16 @@
 import json
 
+
 def fix_errors():
-    with open("errors.json", "r") as f:
+    with open("errors.json") as f:
         lines = f.read().splitlines()
-        
+
     fixes = []
     print(f"Got {len(lines)} JSON messages from errors.json")
     for line in lines:
         try:
             msg = json.loads(line)
-        except:
+        except json.JSONDecodeError:
             continue
         if msg.get("reason") == "compiler-message" and msg["message"].get("code") and msg["message"]["code"]["code"] == "E0609":
             err_msg = msg["message"]["message"]
@@ -18,7 +19,7 @@ def fix_errors():
                     if span["is_primary"]:
                         try:
                             field = err_msg.split("`")[1]
-                        except:
+                        except IndexError:
                             continue
                         fixes.append({
                             "file": span["file_name"],
@@ -27,12 +28,12 @@ def fix_errors():
                             "col_end": span["column_end"],
                             "field": field
                         })
-    
+
     # E0560 is "struct has no field named `x`" (e.g. `Region { x: 0 }`)
     for line in lines:
         try:
             msg = json.loads(line)
-        except:
+        except json.JSONDecodeError:
             continue
         if msg.get("reason") == "compiler-message" and msg["message"].get("code") and msg["message"]["code"]["code"] == "E0560":
             err_msg = msg["message"]["message"]
@@ -47,7 +48,7 @@ def fix_errors():
                         except Exception as e:
                             print(f"Error {e}")
                             continue
-                        
+
                         # Sometimes struct definition has field x:
                         fixes.append({
                             "file": span["file_name"],
@@ -63,29 +64,29 @@ def fix_errors():
 
     # Sort backwards per file
     fixes.sort(key=lambda x: (x["file"], x["line"], x["col_start"]), reverse=True)
-    
+
     for fix in fixes:
         filename = fix["file"]
-        with open(filename, "r") as f:
+        with open(filename) as f:
             content = f.read().splitlines()
-        
+
         line_idx = fix["line"] - 1
         line_str = content[line_idx]
         col_start = fix["col_start"] - 1
         col_end = fix["col_end"] - 1
-        
+
         old_field = fix["field"]
-        
+
         # fallback parsing for E0560
         if ":" in old_field:
             old_field = old_field.split(":")[0].strip()
-        
+
         new_field = f"physical_{old_field}"
-        
+
         # find the exact 'old_field' in that area
         # often span is accurate for E0609, but for E0560 it might include the colon.
         # let's be safe.
-        
+
         # Check if the substring at the location is exactly old_field
         if line_str[col_start:col_end] == old_field:
             content[line_idx] = line_str[:col_start] + new_field + line_str[col_end:]
@@ -102,7 +103,7 @@ def fix_errors():
 
         with open(filename, "w") as f:
             f.write("\n".join(content) + "\n")
-            
+
     print(f"Applied {len(fixes)} fixes")
 
 if __name__ == "__main__":

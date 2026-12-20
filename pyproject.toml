@@ -1,0 +1,23 @@
+[tool.ruff]
+exclude = [
+    ".venv",
+    "build",
+    "dist",
+    "node_modules",
+    "target",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+ignore_missing_imports = true
+explicit_package_bases = true
+exclude = [
+    "^target/",
+    "^build/",
+    "^dist/",
+    "^\\.venv/",
+]

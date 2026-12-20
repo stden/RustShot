@@ -29,6 +29,9 @@ RUN apt-get update \
 # rustfmt and clippy are typically in the official rust image; ensure presence.
 RUN rustup component add rustfmt clippy
 
+# Fail if any command in a pipeline fails.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 # cargo-binstall downloads prebuilt binaries for Rust tools (no compilation).
 RUN curl -fsSL https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz \
     | tar -xz -C /usr/local/cargo/bin/ \
