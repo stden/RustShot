@@ -55,6 +55,8 @@ jobs:
       - name: Run yamllint
         run: yamllint .github/workflows/ .gitlab-ci.yml .yamllint.yml .hadolint.yaml .pre-commit-config.yaml
       - name: Install actionlint
-        run: go install github.com/rhysd/actionlint/cmd/actionlint@latest
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Run actionlint
         run: actionlint
