@@ -620,6 +620,8 @@ fn record_loop(
 /// compatible memory DC, and `HBITMAP` across all frames of a recording session.
 #[cfg(windows)]
 struct GdiRegionCapturer {
+    #[cfg(test)]
+    release_results: Option<mpsc::Sender<[bool; 4]>>,
     hdc_monitor: windows::Win32::Graphics::Gdi::HDC,
     hdc_mem: windows::Win32::Graphics::Gdi::HDC,
     hbm: windows::Win32::Graphics::Gdi::HBITMAP,
@@ -670,6 +672,8 @@ impl GdiRegionCapturer {
             let _ = PatBlt(hdc_mem, 0, 0, bitmap_w as i32, bitmap_h as i32, BLACKNESS);
         }
         Ok(Self {
+            #[cfg(test)]
+            release_results: None,
             hdc_monitor,
             hdc_mem,
             hbm,
@@ -789,10 +793,21 @@ impl Drop for GdiRegionCapturer {
     fn drop(&mut self) {
         use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
         unsafe {
-            SelectObject(self.hdc_mem, self.old_obj);
-            let _ = DeleteObject(self.hbm.into());
-            let _ = DeleteDC(self.hdc_mem);
-            let _ = DeleteDC(self.hdc_monitor);
+            let _previous = SelectObject(self.hdc_mem, self.old_obj);
+            let _bitmap = DeleteObject(self.hbm.into());
+            let _memory = DeleteDC(self.hdc_mem);
+            let _monitor = DeleteDC(self.hdc_monitor);
+
+            // Report the native results without panicking in the destructor.
+            #[cfg(test)]
+            if let Some(results) = &self.release_results {
+                let _ = results.send([
+                    _previous == self.hbm.into(),
+                    _bitmap.as_bool(),
+                    _memory.as_bool(),
+                    _monitor.as_bool(),
+                ]);
+            }
         }
     }
 }
@@ -4124,21 +4139,15 @@ mod tests {
     fn gdi_region_capturer_drop_releases_gdi_handles() {
         use windows::Win32::Graphics::Gdi::{GetObjectType, HGDIOBJ};
 
-        // Run alone: other tests allocate GDI objects in parallel, so a released
-        // handle value may already belong to another object in this process.
-        if rerun_in_child_process("RUSTSHOT_GDI_DROP_TEST_CHILD") {
-            return;
-        }
         // A Windows test host always has a display. Fail rather than skip the check.
         let screens = screenshots::Screen::all().unwrap();
         let screen = screens
             .first()
             .expect("Windows reports at least one screen");
 
-        // SAFETY: The capturer owns the bitmap and both DCs. After drop the test
-        // only queries their type, which returns zero for released handles.
+        // SAFETY: The capturer owns the bitmap and both DCs while queried.
         unsafe {
-            let capturer = GdiRegionCapturer::new(
+            let mut capturer = GdiRegionCapturer::new(
                 screen.display_info.raw_handle.0 as isize,
                 test_region(0, 0, 64, 64),
             )
@@ -4151,10 +4160,17 @@ mod tests {
             for handle in handles {
                 assert_ne!(GetObjectType(HGDIOBJ(handle)), 0);
             }
+            // Check the release calls themselves. Querying stale handle values
+            // after drop cannot tell us whether each deletion succeeded.
+            let (tx, rx) = mpsc::channel();
+            capturer.release_results = Some(tx);
             drop(capturer);
-            for handle in handles {
-                assert_eq!(GetObjectType(HGDIOBJ(handle)), 0);
-            }
+            let [restored, bitmap, memory, monitor] =
+                rx.try_recv().expect("Drop must report GDI cleanup");
+            assert!(restored, "SelectObject did not deselect the capture bitmap");
+            assert!(bitmap, "DeleteObject failed for the capture bitmap");
+            assert!(memory, "DeleteDC failed for the memory DC");
+            assert!(monitor, "DeleteDC failed for the monitor DC");
         }
     }
 
