@@ -1,0 +1,365 @@
+import Std
+
+/-!
+Executable models of RustShot's capture, recording, tray and clipboard algorithms.
+
+Dimensions, offsets and timestamps use natural numbers in the range where the
+Rust arithmetic fits. Coordinates are signed. Costs describe the Rust kernels
+with fixed-width words and constant-time indexed reads. Allocation failures,
+OS calls, codec internals and elapsed time are external inputs. These theorems
+concern the models. They do not establish equivalence to compiled Rust.
+-/
+namespace RustShot.Media
+
+/-! ## Pixel formats (capture.rs and selection.rs) -/
+
+@[ext] structure Pixel where
+  r : UInt8
+  g : UInt8
+  b : UInt8
+  a : UInt8
+  deriving Repr, DecidableEq
+
+def black : Pixel := ⟨0, 0, 0, 255⟩
+def clear : Pixel := ⟨0, 0, 0, 0⟩
+
+/-- Only complete four-byte groups are pixels. The two reductions below take
+linear time and allocate respectively three bytes or one word per pixel. -/
+def pixels (bytes : Array UInt8) : Array Pixel :=
+  Array.ofFn fun i : Fin (bytes.size / 4) =>
+    let j := i.val * 4
+    ⟨bytes[j], bytes[j+1], bytes[j+2], bytes[j+3]⟩
+
+def rgb (bytes : Array UInt8) : Array UInt8 :=
+  (pixels bytes).flatMap fun p => #[p.r, p.g, p.b]
+
+def pack (p : Pixel) : Nat := p.r.toNat * 65536 + p.g.toNat * 256 + p.b.toNat
+
+def unpack (n : Nat) : Pixel :=
+  ⟨UInt8.ofNat (n / 65536), UInt8.ofNat (n / 256), UInt8.ofNat n, 255⟩
+
+def softbuffer (bytes : Array UInt8) := (pixels bytes).map pack
+
+theorem unpack_pack (p : Pixel) : unpack (pack p) = {p with a := 255} := by
+  have hr := p.r.toNat_lt
+  have hg := p.g.toNat_lt
+  have hb := p.b.toNat_lt
+  apply Pixel.ext <;> first | rfl | apply UInt8.toNat_inj.mp <;>
+    simp only [unpack, pack, UInt8.toNat_ofNat'] <;> omega
+
+/-- Swap the first and third bytes. The Win32 window path forces opaque alpha.
+Rust changes complete groups in place and leaves any trailing bytes alone. -/
+def swapRB (p : Pixel) : Pixel := ⟨p.b, p.g, p.r, p.a⟩
+def windowPixel (p : Pixel) : Pixel := {swapRB p with a := 255}
+
+theorem swap_twice (p : Pixel) : swapRB (swapRB p) = p := rfl
+example : rgb #[1, 2, 3, 0, 9] = #[1, 2, 3] := by decide
+example : softbuffer #[1, 2, 3, 0] = #[0x010203] := by
+  simp only [softbuffer, pixels, Array.map_ofFn]
+  decide
+
+/-! ## Row strides and cropping -/
+
+structure Size where
+  w : Nat
+  h : Nat
+  deriving Repr, DecidableEq
+
+def Size.area (s : Size) := s.w * s.h
+def Size.stride (s : Size) := s.w * 4
+def Size.bytes (s : Size) := s.stride * s.h
+
+structure Region where
+  x : Int
+  y : Int
+  size : Size
+  deriving Repr, DecidableEq
+
+/-- Strict bounds used by packed selection and the recording region check. -/
+def fits (s : Size) (r : Region) : Bool :=
+  r.x ≥ 0 && r.y ≥ 0 && r.size.w > 0 && r.size.h > 0 &&
+  r.x.toNat + r.size.w ≤ s.w && r.y.toNat + r.size.h ≤ s.h
+
+def raster (s : Size) (atXY : Nat → Nat → Pixel) : Array Pixel :=
+  Array.ofFn fun i : Fin s.area => atXY (i.val % s.w) (i.val / s.w)
+
+/-- Strip end-of-row padding on macOS (patches/screenshots/src/image_utils.rs).
+The input has one pitch per row. Only complete rows are copied. -/
+def tightRows (width pitch : Nat) (bytes : Array UInt8) : Option (Array UInt8) :=
+  let stride := width * 4
+  if pitch = 0 ∨ pitch < stride then none else
+    some (Array.ofFn fun i : Fin (bytes.size / pitch * stride) =>
+      bytes[i.val / stride * pitch + i.val % stride]!)
+
+example : tightRows 1 5 #[1, 2, 3, 4, 0, 5, 6, 7, 8, 0] =
+    some #[1, 2, 3, 4, 5, 6, 7, 8] := by decide
+
+/-- Packed crops validate the entire source but unpack only the selected pixels.
+Both crop paths take O(output area) time and space for nonempty crops. -/
+def cropPacked (s : Size) (data : Array Nat) (r : Region) : Option (Array Pixel) :=
+  if fits s r && data.size ≥ s.area then
+    some (raster r.size fun x y => unpack data[(r.y.toNat + y) * s.w + r.x.toNat + x]!)
+  else none
+
+/-- Raw RGBA preserves alpha. A full-screen crop returns the owned image in O(1).
+Other requests use imageops::crop_imm, which clips at the far edges. -/
+def cropRaw (s : Size) (data : Array Pixel) (r : Region) : Option (Size × Array Pixel) :=
+  if r.x < 0 ∨ r.y < 0 ∨ data.size < s.area then none
+  else if r = ⟨0, 0, s⟩ then some (s, data)
+  else
+    let size := Size.mk (min r.size.w (s.w - r.x.toNat)) (min r.size.h (s.h - r.y.toNat))
+    some (size, raster size fun x y =>
+      data.getD ((r.y.toNat + y) * s.w + r.x.toNat + x) clear)
+
+example : cropPacked ⟨2, 1⟩ #[0, 0x010203] ⟨1, 0, ⟨1, 1⟩⟩ =
+    some #[⟨1, 2, 3, 255⟩] := by decide
+example : cropPacked ⟨2, 1⟩ #[0, 1] ⟨1, 0, ⟨2, 1⟩⟩ = none := by decide
+example : cropRaw ⟨2, 1⟩ #[black, clear] ⟨1, 0, ⟨2, 1⟩⟩ =
+    some (⟨1, 1⟩, #[clear]) := by decide
+
+/-! ## Bottom-up RGB32 frames (record.rs) -/
+
+/-- The destination row number counts up from the bottom. Source rows keep
+their own stride even when cropped. A short row and all later rows are padding.
+A preallocated Rust destination costs O(width × height) time and O(1) scratch
+for positive dimensions. The model returns the written pixels as a new array. -/
+def bottomUp (src dst : Size) (data : Array Pixel) (convert : Pixel → Pixel)
+    (pad : Pixel := black) : Array Pixel :=
+  let copyWidth := min src.w dst.w
+  raster dst fun x row =>
+    let y := dst.h - 1 - row
+    let start := y * src.w
+    if y < src.h ∧ x < copyWidth ∧ start + copyWidth ≤ data.size then
+      convert (data.getD (start + x) pad)
+    else pad
+
+/-- If the output is too short the region converters leave it untouched.
+RGBA input needs a swap. Top-down BGRA input from GDI needs only the row flip. -/
+def regionFrame (src dst : Size) (data : Array Pixel) (capacity : Nat) (rgba : Bool) :=
+  if capacity < dst.bytes then none
+  else some (bottomUp src dst data (if rgba then swapRB else id))
+
+/-- The tight RGBA converter infers complete source rows on short input.
+A partial first row can still supply a narrower one-row image. -/
+def tightFrame (dst : Size) (data : Array Pixel) (capacity : Nat) :=
+  let w := min dst.w data.size
+  let h := if w = 0 then 0 else min dst.h (data.size / w)
+  regionFrame ⟨w, h⟩ dst data capacity true
+
+/-- The strict padded helper rejects undersized buffers and zero-fills margins. -/
+def checkedFrame (src dst : Size) (data : Array Pixel) (capacity : Nat) :=
+  if src.w > dst.w ∨ src.h > dst.h ∨ data.size < src.area ∨ capacity < dst.bytes then none
+  else some (bottomUp src dst data swapRB clear)
+
+theorem frame_bytes (src dst : Size) (data : Array Pixel) (f : Pixel → Pixel) (pad : Pixel) :
+    (bottomUp src dst data f pad).size * 4 = dst.bytes := by
+  simp only [bottomUp, raster, Array.size_ofFn, Size.area, Size.bytes, Size.stride]
+  exact Nat.mul_right_comm _ _ _
+
+/-- Even when the strides differ, every pixel of a complete copied row lands
+in the mirrored destination row at exactly the same column. -/
+theorem copied_pixel (src dst : Size) (data : Array Pixel) (f : Pixel → Pixel) (pad : Pixel)
+    (x y : Nat) (hx : x < min src.w dst.w) (hy : y < min src.h dst.h)
+    (row : y * src.w + min src.w dst.w ≤ data.size) :
+    (bottomUp src dst data f pad)[(dst.h - 1 - y) * dst.w + x]? =
+      some (f (data.getD (y * src.w + x) pad)) := by
+  let rev := dst.h - 1 - y
+  have fitsRow : (rev + 1) * dst.w ≤ dst.h * dst.w :=
+    Nat.mul_le_mul_right _ (by unfold rev; omega)
+  rw [Nat.succ_mul] at fitsRow
+  have bound : rev * dst.w + x < dst.area := by
+    rw [Size.area, Nat.mul_comm dst.w dst.h]
+    omega
+  have col : x < dst.w := by omega
+  have mirror : dst.h - 1 - rev = y := by unfold rev; omega
+  simp only [bottomUp, raster, Array.getElem?_ofFn]
+  split
+  · rw [Nat.add_comm (rev * dst.w) x, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt col,
+        Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt col, Nat.zero_add, mirror]
+    simp [show y < src.h by omega, hx, row]
+  · contradiction
+
+example : bottomUp ⟨2, 2⟩ ⟨1, 3⟩ #[⟨1,2,3,4⟩, clear, ⟨5,6,7,8⟩] swapRB =
+    #[black, ⟨7,6,5,8⟩, ⟨3,2,1,4⟩] := by decide
+example : regionFrame ⟨1, 1⟩ ⟨1, 1⟩ #[black] 3 false = none := by decide
+example : tightFrame ⟨2, 1⟩ #[clear] 8 = some #[clear, black] := by decide
+
+/-! ## Recording setup and timing -/
+
+inductive StartError where
+  | zeroFps | excessiveFps | unsupported
+  deriving Repr, DecidableEq
+
+def validateStart (fps : Nat) (windows : Bool) : Option StartError :=
+  if fps = 0 then some .zeroFps
+  else if fps > 240 then some .excessiveFps
+  else if windows then none else some .unsupported
+
+/-- In the writer, valid geometry and a matching display origin are required
+before the output file is created. The origin search costs O(displays). -/
+def recordingMonitor (origins : List (Int × Int)) (origin : Int × Int) (r : Region) :=
+  if r.x < 0 ∨ r.y < 0 ∨ r.size.area = 0 then none else origins.idxOf? origin
+
+def roundEven (n : Nat) := (n + 1) / 2 * 2
+def encodedDimension (n : Nat) := if n = 0 then 0 else max 64 (roundEven n)
+
+theorem encoder_valid (n : Nat) (h : 0 < n) :
+    n ≤ encodedDimension n ∧ 64 ≤ encodedDimension n ∧ encodedDimension n % 2 = 0 := by
+  unfold encodedDimension roundEven
+  split <;> omega
+
+def packPair (hi lo : UInt32) := hi.toNat * 2^32 + lo.toNat
+
+/-- GDI writes directly into the media buffer when the bitmap already has the
+encoded size. Otherwise it needs a top-down scratch bitmap of O(bitmap area).
+Only initialization failure selects the screen capture fallback. -/
+inductive FramePath where
+  | directBgra | flipBgra | convertRgba
+  deriving Repr, DecidableEq
+
+def framePath (bitmap : Option Size) (dst : Size) : FramePath :=
+  match bitmap with
+  | none => .convertRgba
+  | some size => if size = dst then .directBgra else .flipBgra
+
+/-- First successful Media Foundation setup, in order of preference. -/
+inductive Writer where
+  | lowLatency (hardware : Bool) | defaults
+  deriving Repr, DecidableEq
+
+def configureWriter (works : Writer → Bool) : Option Writer :=
+  [.lowLatency true, .lowLatency false, .defaults].find? works
+
+def durationHns (fps : Nat) := 10000000 / fps
+def sampleTime (fps written : Nat) := written * durationHns fps
+
+/-- Each attempt costs O(1) scheduling work. Successful writes alone advance
+the timestamp. The wait is in nanoseconds and saturates at zero. A stop message
+or disconnected control pipe causes finalization, a timeout starts another frame. -/
+def afterAttempt (fps written elapsedNs : Nat) (success stopOrDisconnect : Bool) :=
+  (written + (if success then 1 else 0), 1000000000 / fps - elapsedNs, stopOrDisconnect)
+
+theorem timestamp_step (fps n : Nat) :
+    sampleTime fps (n + 1) = sampleTime fps n + durationHns fps := by
+  simp [sampleTime, Nat.add_mul]
+
+example : validateStart 241 false = some .excessiveFps := by decide
+example : configureWriter (· != .lowLatency true) = some (.lowLatency false) := by decide
+example : packPair 1920 1080 = 0x78000000438 := by decide
+example : sampleTime 30 3 = 999999 := by decide
+example : afterAttempt 60 8 20000000 false false = (8, 0, false) := by decide
+
+/-! ## Linux selection pipe (selection_clipboard.rs) -/
+
+def le32 (n : Nat) : List UInt8 :=
+  [UInt8.ofNat n, UInt8.ofNat (n / 256), UInt8.ofNat (n / 65536), UInt8.ofNat (n / 16777216)]
+
+def read32 (a b c d : UInt8) :=
+  a.toNat + b.toNat * 256 + c.toNat * 65536 + d.toNat * 16777216
+
+def transferable (s : Size) : Bool := s.bytes > 0 && s.bytes ≤ 512 * 1024 * 1024
+
+inductive Transfer where
+  | cancelled | partialHeader | invalidSize | partialPixels
+  | image (size : Size) (bytes : List UInt8)
+  deriving Repr, DecidableEq
+
+/-- Two little-endian u32 fields precede exactly one RGBA image. A first-byte
+EOF means cancellation. The reader stops at the declared length even when more
+data follows. Time and receiver storage are O(declared bytes) after validation. -/
+def receive : List UInt8 → Transfer
+  | [] => .cancelled
+  | a::b::c::d::e::f::g::h::rest =>
+    let s := Size.mk (read32 a b c d) (read32 e f g h)
+    if transferable s then
+      let payload := rest.take s.bytes
+      if payload.length = s.bytes then .image s payload else .partialPixels
+    else .invalidSize
+  | _ => .partialHeader
+
+def send (s : Size) (data : List UInt8) : Option (List UInt8) :=
+  let payload := data.take s.bytes
+  if transferable s && payload.length = s.bytes then some (le32 s.w ++ le32 s.h ++ payload)
+  else none
+
+private theorem read_word (n : Nat) (h : n < 2^32) :
+    read32 (UInt8.ofNat n) (UInt8.ofNat (n / 256)) (UInt8.ofNat (n / 65536))
+      (UInt8.ofNat (n / 16777216)) = n := by
+  simp only [read32, UInt8.toNat_ofNat']
+  omega
+
+theorem pipe_roundtrip (s : Size) (data : List UInt8) (hw : s.w < 2^32) (hh : s.h < 2^32)
+    (valid : transferable s) (len : data.length = s.bytes) :
+    (send s data).map receive = some (.image s data) := by
+  have takeAll : data.take s.bytes = data := by rw [← len, List.take_length]
+  simp [send, takeAll, valid, len, le32, receive, read_word _ hw, read_word _ hh]
+
+example : receive [] = .cancelled := by decide
+example : receive (le32 1 ++ le32 1 ++ [1, 2]) = .partialPixels := by decide
+example : receive (le32 16384 ++ le32 16384) = .invalidSize := by decide
+
+/-! ## Capture and save policy (capture.rs), tray glyph (tray.rs) -/
+
+def resolveScreen (count : Nat) (requested : Option Nat) : Option Nat :=
+  let i := requested.getD 0
+  if i < count then some i else none
+
+inductive Format where
+  | png | jpg | bmp
+  deriving Repr, DecidableEq
+
+/-- The clock supplies the local YYYYMMDD_HHMMSS_NNNNNNNNN stamp.
+Generating a path costs O(directory bytes). Explicit output is used verbatim. -/
+def screenshotPath (requested : Option System.FilePath) (dir : System.FilePath)
+    (stamp : String) (format : Format) : System.FilePath :=
+  match requested with
+  | some path => path
+  | none =>
+    let ext := match format with | .png => "png" | .jpg => "jpg" | .bmp => "bmp"
+    dir / s!"screenshot_{stamp}.{ext}"
+
+def recordingPath (dir : System.FilePath) (stamp : String) : System.FilePath :=
+  dir / s!"recording_{stamp}.mp4"
+
+inductive Encoder where
+  | pngFastSub | jpeg (quality : Nat) | bmp
+  deriving Repr, DecidableEq
+
+/-- The JPEG path allocates a linear RGB copy. PNG and BMP borrow RGBA. -/
+def encoderInput (format : Format) (raw : Array UInt8) : Encoder × Array UInt8 :=
+  match format with
+  | .png => (.pngFastSub, raw)
+  | .jpg => (.jpeg 90, rgb raw)
+  | .bmp => (.bmp, raw)
+
+inductive SaveFailure where
+  | directory | create | encode | flush
+  deriving Repr, DecidableEq
+
+def save (fails : SaveFailure → Bool) : Option SaveFailure :=
+  [.directory, .create, .encode, .flush].find? fails
+
+/-- The predicate means attempt deletion. Equal paths and canonical aliases
+are protected. A save error keeps the original, a decode failure discards it. -/
+def discardPortalCopy (aliasesOutput decoded : Bool) (failure : Option SaveFailure) : Bool :=
+  !aliasesOutput && (!decoded || failure.isNone)
+
+theorem preserve_alias (decoded : Bool) (failure : Option SaveFailure) :
+    discardPortalCopy true decoded failure = false := by simp [discardPortalCopy]
+
+example : discardPortalCopy false true (some .flush) = false := by decide
+
+/-- The icon is rasterized at compile time. Its fixed 32 × 32 size bounds
+the cost of copying its 4096 RGBA bytes at startup. -/
+def iconPixel (x y : Nat) : Pixel :=
+  if 4 ≤ x ∧ x ≤ 28 ∧ 6 ≤ y ∧ y ≤ 26 then
+    if (Int.ofNat x - 16)^2 + (Int.ofNat y - 16)^2 ≤ 36 then ⟨255,255,255,255⟩
+    else ⟨41,128,185,255⟩
+  else clear
+
+def trayIcon := raster ⟨32, 32⟩ iconPixel
+example : iconPixel 22 16 = ⟨255,255,255,255⟩ := by decide
+example : iconPixel 23 16 = ⟨41,128,185,255⟩ := by decide
+example : iconPixel 16 27 = clear := by decide
+
+end RustShot.Media

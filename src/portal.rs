@@ -257,6 +257,18 @@ fn wait_for_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_reports_unavailable_session_bus_before_subscribing() {
+        if !crate::desktop_test::run_in_session("tty") {
+            return;
+        }
+        let error = request_screenshot().unwrap_err();
+        assert!(
+            error.starts_with("Cannot reach the desktop session bus: "),
+            "{error}"
+        );
+    }
     use dbus::channel::Sender;
 
     fn own_portal_name() -> Connection {

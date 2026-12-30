@@ -128,18 +128,17 @@ pub fn create_tray() -> Result<TrayIcon, Box<dyn std::error::Error>> {
 }
 
 fn icon_from_rgba_pixels(rgba: Vec<u8>) -> Result<Icon, Box<dyn std::error::Error>> {
-    let expected_byte_len = (DEFAULT_ICON_SIZE * DEFAULT_ICON_SIZE * 4) as usize;
-    if rgba.len() != expected_byte_len {
+    if rgba.len() != DEFAULT_ICON_BYTE_LEN {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "Expected {expected_byte_len} RGBA bytes for tray icon, got {}",
+                "Expected {DEFAULT_ICON_BYTE_LEN} RGBA bytes for tray icon, got {}",
                 rgba.len()
             ),
         )
         .into());
     }
-    Icon::from_rgba(rgba, DEFAULT_ICON_SIZE, DEFAULT_ICON_SIZE).map_err(|e| e.into())
+    Icon::from_rgba(rgba, DEFAULT_ICON_SIZE, DEFAULT_ICON_SIZE).map_err(Into::into)
 }
 
 /// Create a simple default icon (blue camera-like icon)

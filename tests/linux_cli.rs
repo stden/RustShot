@@ -79,6 +79,18 @@ fn unsupported_child_modes_report_errors_without_writing_image_data() {
 }
 
 #[test]
+fn x11_enumeration_errors_reach_stderr_even_when_the_log_is_unwritable() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("RustShot"), b"occupied").unwrap();
+    let output = headless_command(home.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .arg("--list")
+        .output()
+        .unwrap();
+    assert_error(output, "Failed to get screens:");
+}
+
+#[test]
 fn tray_startup_without_a_display_reports_the_gtk_failure() {
     let home = tempfile::tempdir().unwrap();
     let output = headless_command(home.path()).output().unwrap();

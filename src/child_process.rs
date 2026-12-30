@@ -163,6 +163,34 @@ mod tests {
     const READY: &str = "RUSTSHOT_CHILD_READY";
     const STOPPED: &str = "RUSTSHOT_CHILD_STOPPED";
 
+    #[test]
+    fn missing_helper_signal_terminates_and_reaps_the_child() {
+        let (mut child, exited) = spawn_helper("selection");
+        let result = wait_for_signal(&mut child, exited, Duration::ZERO);
+        assert_eq!(result, Err(mpsc::RecvTimeoutError::Timeout));
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn watchdog_bounds_a_helper_left_running_without_a_stop_signal() {
+        let (mut child, exited) = spawn_helper("watchdog");
+        wait_for_signal(&mut child, exited, Duration::from_secs(5)).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(99));
+    }
+
+    fn wait_for_signal<T>(
+        child: &mut Child,
+        signal: Receiver<T>,
+        timeout: Duration,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        let result = signal.recv_timeout(timeout);
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+
     fn spawn_helper(mode: &str) -> (Child, Receiver<String>) {
         let test_name = format!(
             "{}::subprocess_helper",
@@ -192,11 +220,8 @@ mod tests {
             let _ = stdout.read_to_string(&mut output);
             let _ = exit_tx.send(output);
         });
-        if let Err(e) = ready_rx.recv_timeout(Duration::from_secs(5)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("Child helper did not become ready: {e}");
-        }
+        wait_for_signal(&mut child, ready_rx, Duration::from_secs(5))
+            .expect("Child helper did not become ready");
         (child, exit_rx)
     }
 
@@ -205,14 +230,19 @@ mod tests {
         let Ok(mode) = std::env::var(HELPER_MODE) else {
             return;
         };
-        // Keep a failed regression test from leaving a helper behind forever.
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(15));
-            std::process::exit(99);
-        });
         let stop = (mode == "recording").then(|| RecordingStop::listen(std::io::stdin()).unwrap());
         println!("{READY}");
         std::io::stdout().flush().unwrap();
+        // Keep a failed regression test from leaving a helper behind forever.
+        let watchdog = if mode == "watchdog" {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(15)
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(watchdog);
+            std::process::exit(99);
+        });
         if let Some(stop) = stop {
             stop.wait();
             std::thread::sleep(Duration::from_millis(100));
