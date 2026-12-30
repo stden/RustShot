@@ -10,11 +10,12 @@ pub fn copy_image(
     })
 }
 
-fn copy_image_with<C, E1, E2>(
+/// Keep the ownership policy independent of the platform clipboard connection.
+fn copy_image_with<'image, C, E1, E2>(
     owner: &mut Option<C>,
-    image: &image::RgbaImage,
+    image: &'image image::RgbaImage,
     create_clipboard: impl FnOnce() -> Result<C, E1>,
-    set_image: impl FnOnce(&mut C, arboard::ImageData<'_>) -> Result<(), E2>,
+    set_image: impl FnOnce(&mut C, arboard::ImageData<'image>) -> Result<(), E2>,
 ) -> Result<(), String>
 where
     E1: std::fmt::Display,
@@ -65,6 +66,7 @@ mod tests {
                 Ok::<_, &str>(Vec::new())
             },
             |slot, data| {
+                assert!(matches!(data.bytes, std::borrow::Cow::Borrowed(_)));
                 slot.push((data.width, data.height, data.bytes.into_owned()));
                 Ok::<_, &str>(())
             },
@@ -106,7 +108,7 @@ mod tests {
             &mut owner,
             &image,
             || Err::<(), &str>("no display"),
-            |_, _| Ok::<_, &str>(()),
+            |_, _| -> Result<(), &str> { panic!("write must not run without an owner") },
         )
         .unwrap_err();
 
@@ -129,6 +131,17 @@ mod tests {
 
         assert_eq!(err, "Failed to copy to clipboard: busy");
         assert_eq!(owner, Some("clipboard-handle"));
+        copy_image_with(
+            &mut owner,
+            &image,
+            || -> Result<_, &str> { panic!("retry must reuse the existing clipboard") },
+            |clipboard, data| {
+                assert_eq!(*clipboard, "clipboard-handle");
+                assert_eq!(data.bytes.as_ref(), image.as_raw().as_slice());
+                Ok::<_, &str>(())
+            },
+        )
+        .unwrap();
     }
 }
 
