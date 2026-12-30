@@ -207,12 +207,92 @@ struct RustShotApp {
     hotkey_manager: GlobalHotKeyManager,
     hotkeys: hotkeys::HotkeyController,
     next_settings_check: std::time::Instant,
+    settings_stamp: Option<FileStamp>,
     children: child_process::ChildProcesses,
+    save_worker: SaveWorker,
     #[cfg(target_os = "linux")]
     selection_images: std::sync::mpsc::Receiver<selection_clipboard::ImageResult>,
     #[cfg(target_os = "linux")]
     selection_image_sender: std::sync::mpsc::Sender<selection_clipboard::ImageResult>,
     clipboard: Option<Clipboard>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+type SaveJob = Box<dyn FnOnce() + Send>;
+const SAVE_WORKER_QUEUE_CAPACITY: usize = 8;
+
+/// Bounded persistent worker for background disk screenshot encoding, preventing
+/// unbounded concurrent thread/image accumulation on repeated Alt+PrintScreen presses.
+#[derive(Default)]
+struct SaveWorker {
+    sender: Option<std::sync::mpsc::SyncSender<SaveJob>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SaveWorker {
+    fn ensure_started(&mut self) -> Result<&std::sync::mpsc::SyncSender<SaveJob>, String> {
+        if self.sender.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<SaveJob>(SAVE_WORKER_QUEUE_CAPACITY);
+            let join = std::thread::Builder::new()
+                .name("window-save".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        job();
+                    }
+                })
+                .map_err(|e| format!("Failed to start window save worker: {e}"))?;
+            self.sender = Some(tx);
+            self.join = Some(join);
+        }
+        Ok(self.sender.as_ref().expect("worker sender initialized"))
+    }
+
+    fn enqueue(&mut self, job: impl FnOnce() + Send + 'static) -> bool {
+        let sender = match self.ensure_started() {
+            Ok(sender) => sender,
+            Err(e) => {
+                error!("{e}");
+                return false;
+            }
+        };
+        match sender.try_send(Box::new(job)) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                error!("Window save queue is full; dropping excess save task");
+                false
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                error!("Window save worker disconnected unexpectedly");
+                false
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        drop(self.sender.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for SaveWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 #[cfg(test)]
@@ -253,7 +333,10 @@ impl RustShotApp {
     fn new() -> Result<Self, String> {
         let manager = GlobalHotKeyManager::new()
             .map_err(|e| format!("Failed to create hotkey manager: {e}"))?;
-        let hotkeys = hotkeys::HotkeyController::new(settings::load_settings().hotkeys, &manager)?;
+        let settings_path = settings::settings_path();
+        let initial_settings = settings::load_settings();
+        let settings_stamp = file_stamp(&settings_path);
+        let hotkeys = hotkeys::HotkeyController::new(initial_settings.hotkeys, &manager)?;
 
         info!("Hotkeys registered");
 
@@ -264,8 +347,10 @@ impl RustShotApp {
             _tray: None,
             hotkey_manager: manager,
             hotkeys,
-            next_settings_check: std::time::Instant::now(),
+            next_settings_check: std::time::Instant::now() + std::time::Duration::from_millis(500),
+            settings_stamp,
             children: child_process::ChildProcesses::default(),
+            save_worker: SaveWorker::default(),
             #[cfg(target_os = "linux")]
             selection_images,
             #[cfg(target_os = "linux")]
@@ -280,6 +365,12 @@ impl RustShotApp {
             return;
         }
         self.next_settings_check = now + std::time::Duration::from_millis(500);
+        let settings_path = settings::settings_path();
+        let current_stamp = file_stamp(&settings_path);
+        if current_stamp == self.settings_stamp {
+            return;
+        }
+        self.settings_stamp = current_stamp;
         let mut saved = settings::load_settings();
         match self
             .hotkeys
@@ -292,6 +383,7 @@ impl RustShotApp {
                 let message = match settings::save_settings(&saved) {
                     Ok(()) => {
                         self.hotkeys.acknowledge_restored_bindings();
+                        self.settings_stamp = file_stamp(&settings_path);
                         format!("{error}\n\nThe previous shortcuts were restored in Settings.")
                     }
                     Err(save_error) => format!("{error}\n\nCould not restore Settings: {save_error}. Edit the shortcuts in Settings and save again."),
@@ -302,14 +394,22 @@ impl RustShotApp {
     }
 
     fn handle_window_capture(&mut self) {
-        let _ = handle_window_capture_with(
-            settings::load_settings(),
-            capture::capture_active_window_image,
-            |image| clipboard::copy_image(&mut self.clipboard, image),
-            |rgba_image, format, screenshots_dir| {
-                capture::save_captured_image_in_dir(rgba_image, None, format, screenshots_dir)
-            },
-        );
+        let settings = settings::load_settings();
+        let format = settings_capture_format(&settings);
+        let screenshots_dir = settings.screenshots_dir;
+        let Some(rgba_image) =
+            capture_and_copy_window(capture::capture_active_window_image, |image| {
+                clipboard::copy_image(&mut self.clipboard, image)
+            })
+        else {
+            return;
+        };
+        self.save_worker.enqueue(move || {
+            match capture::save_captured_image_in_dir(&rgba_image, None, format, &screenshots_dir) {
+                Ok(path) => info!("Window screenshot saved to: {}", path.display()),
+                Err(e) => error!("Window capture error: {}", e),
+            }
+        });
     }
 
     fn handle_capture(&mut self, command_for: impl FnOnce(PathBuf) -> Command) {
@@ -404,6 +504,32 @@ impl RustShotApp {
     }
 }
 
+fn capture_and_copy_window<CaptureImg, CopyImg>(
+    capture_image: CaptureImg,
+    copy_image: CopyImg,
+) -> Option<image::RgbaImage>
+where
+    CaptureImg: FnOnce() -> Result<image::RgbaImage, String>,
+    CopyImg: FnOnce(&image::RgbaImage) -> Result<(), String>,
+{
+    match capture_image() {
+        Ok(rgba_image) => {
+            // Capture and copy on the hotkey thread, before foreground focus or
+            // slow disk encoding can change what Alt+PrintScreen delivers.
+            match copy_image(&rgba_image) {
+                Ok(()) => info!("Active window copied to clipboard!"),
+                Err(e) => error!("Window clipboard error: {e}"),
+            }
+            Some(rgba_image)
+        }
+        Err(e) => {
+            error!("Window capture error: {}", e);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
 fn handle_window_capture_with<CaptureImg, CopyImg, SaveImg>(
     settings: settings::Settings,
     capture_image: CaptureImg,
@@ -419,26 +545,13 @@ where
 {
     let format = settings_capture_format(&settings);
     let screenshots_dir = settings.screenshots_dir;
-    match capture_image() {
-        Ok(rgba_image) => {
-            // Capture and copy on the hotkey thread, before foreground focus or
-            // slow disk encoding can change what Alt+PrintScreen delivers.
-            match copy_image(&rgba_image) {
-                Ok(()) => info!("Active window copied to clipboard!"),
-                Err(e) => error!("Window clipboard error: {e}"),
-            }
-            Some(std::thread::spawn(move || {
-                match save_image(&rgba_image, format, &screenshots_dir) {
-                    Ok(path) => info!("Window screenshot saved to: {}", path.display()),
-                    Err(e) => error!("Window capture error: {}", e),
-                }
-            }))
+    let rgba_image = capture_and_copy_window(capture_image, copy_image)?;
+    Some(std::thread::spawn(move || {
+        match save_image(&rgba_image, format, &screenshots_dir) {
+            Ok(path) => info!("Window screenshot saved to: {}", path.display()),
+            Err(e) => error!("Window capture error: {}", e),
         }
-        Err(e) => {
-            error!("Window capture error: {}", e);
-            None
-        }
-    }
+    }))
 }
 
 fn spawn_selection_if_idle_with<Child, Status, GetExe, SpawnChild>(
@@ -766,6 +879,7 @@ impl ApplicationHandler for RustShotApp {
         if let Err(e) = self.children.shutdown() {
             error!("Failed to stop child processes: {e}");
         }
+        self.save_worker.shutdown();
     }
 
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
@@ -812,14 +926,11 @@ impl ApplicationHandler for RustShotApp {
                 }
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(if cfg!(target_os = "linux") {
-                    40
-                } else {
-                    250
-                }),
-        ));
+        #[cfg(target_os = "linux")]
+        let next_wake = std::time::Instant::now() + std::time::Duration::from_millis(40);
+        #[cfg(not(target_os = "linux"))]
+        let next_wake = self.next_settings_check;
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
 }
 
@@ -1091,14 +1202,25 @@ fn open_screenshot_directory(path: &Path) {
     let _ = file_manager_command(path).spawn();
 }
 
+const fn default_log_level() -> log::LevelFilter {
+    #[cfg(debug_assertions)]
+    {
+        log::LevelFilter::Debug
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        log::LevelFilter::Info
+    }
+}
+
 /// Initialise file-based logging to `%APPDATA%/RustShot/rustshot.log`.
 /// Silently falls back to no logging on any failure.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn init_logging() {
-    use simplelog::{Config, LevelFilter, WriteLogger};
+    use simplelog::{Config, WriteLogger};
     let path = settings::log_file_path();
     if let Ok(file) = open_log_file(&path) {
-        let _ = WriteLogger::init(LevelFilter::Debug, Config::default(), file);
+        let _ = WriteLogger::init(default_log_level(), Config::default(), file);
     }
 }
 
@@ -1294,6 +1416,55 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn tray_polls_on_a_deadline_and_drains_window_saves_on_exit() {
+        use std::time::{Duration, Instant};
+        use winit::platform::pump_events::EventLoopExtPumpEvents;
+
+        if !desktop_test::run_on_private_display() {
+            return;
+        }
+
+        // Borrow the active loop for one tick, without installing a tray icon.
+        struct Tick<'a>(&'a mut RustShotApp);
+        impl ApplicationHandler for Tick<'_> {
+            fn resumed(&mut self, active: &ActiveEventLoop) {
+                let delay = Duration::from_millis(40);
+                let earliest = Instant::now() + delay;
+                self.0.about_to_wait(active);
+                let latest = Instant::now() + delay;
+                let ControlFlow::WaitUntil(wake) = active.control_flow() else {
+                    panic!("tray must schedule another poll");
+                };
+                assert!((earliest..=latest).contains(&wake));
+                self.0.exiting(active);
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+
+        init_logging();
+        let mut event_loop = linux_desktop::test_event_loop();
+        let mut app = RustShotApp::new().unwrap();
+        app.handle_window_capture();
+        assert!(app.save_worker.sender.is_none());
+        log::logger().flush();
+        let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
+        assert!(
+            log.contains(
+                "Window capture error: Active window capture is only supported on Windows"
+            ),
+            "{log}"
+        );
+
+        let (done, saved) = std::sync::mpsc::channel();
+        assert!(app.save_worker.enqueue(move || done.send(()).unwrap()));
+        event_loop.pump_app_events(Some(Duration::ZERO), &mut Tick(&mut app));
+        assert!(app.save_worker.sender.is_none() && app.save_worker.join.is_none());
+        assert_eq!(saved.try_recv(), Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn tray_polls_settings_and_restores_only_invalid_shortcuts() {
         if !desktop_test::run_on_private_display() {
             return;
@@ -1304,16 +1475,19 @@ mod tests {
         let mut saved = settings::load_settings();
         app.refresh_hotkeys();
         let previous_keys = app.hotkeys.keys();
+        let previous_stamp = app.settings_stamp;
 
         saved.hotkeys.screenshot = "Ctrl+Shift+S".into();
         settings::save_settings(&saved).unwrap();
         app.next_settings_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
         app.refresh_hotkeys();
         assert_eq!(app.hotkeys.keys(), previous_keys);
+        assert_eq!(app.settings_stamp, previous_stamp);
 
         app.next_settings_check = std::time::Instant::now();
         app.refresh_hotkeys();
         assert_eq!(app.hotkeys.keys(), saved.hotkeys.parse().unwrap());
+        assert_eq!(app.settings_stamp, file_stamp(&settings::settings_path()));
 
         saved.recording_fps = 25;
         let mut invalid = saved.clone();
@@ -1328,6 +1502,7 @@ mod tests {
             app.refresh_hotkeys();
             assert_eq!(app.hotkeys.bindings(), &saved.hotkeys);
             assert_eq!(settings::load_settings(), saved);
+            assert_eq!(app.settings_stamp, file_stamp(&settings::settings_path()));
         }
         log::logger().flush();
         let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
@@ -4963,5 +5138,106 @@ mod tests {
         std::fs::write(&blocker, b"x").unwrap();
         assert!(open_log_file(&blocker.join("sub").join("rustshot.log")).is_err());
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn file_stamp_detects_missing_unchanged_and_modified_files() {
+        let dir =
+            std::env::temp_dir().join(format!("rustshot_file_stamp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+
+        assert_eq!(file_stamp(&file), None);
+        std::fs::write(&file, b"{}").unwrap();
+        let stamp_a = file_stamp(&file).expect("existing file must have stamp");
+        assert_eq!(file_stamp(&file), Some(stamp_a));
+
+        std::fs::write(&file, b"{\"recording_fps\":60}").unwrap();
+        let stamp_b = file_stamp(&file).expect("updated file must have stamp");
+        assert_ne!(stamp_a, stamp_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_worker_reuses_one_thread_and_shutdown_is_idempotent() {
+        let mut worker = SaveWorker::default();
+        let (report, threads) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let report = report.clone();
+            assert!(worker.enqueue(move || report.send(std::thread::current().id()).unwrap()));
+        }
+        let worker_id = worker.join.as_ref().unwrap().thread().id();
+        assert_ne!(worker_id, std::thread::current().id());
+        worker.shutdown();
+        worker.shutdown();
+        assert!(worker.sender.is_none() && worker.join.is_none());
+        assert_eq!(threads.try_iter().collect::<Vec<_>>(), [worker_id; 2]);
+    }
+
+    #[test]
+    fn save_worker_rejects_disconnected_queue_and_restarts_after_shutdown() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<SaveJob>(1);
+        drop(receiver);
+        let mut worker = SaveWorker {
+            sender: Some(sender),
+            join: None,
+        };
+        assert!(!worker.enqueue(|| panic!("disconnected job must not run")));
+        worker.shutdown();
+
+        let (done, result) = std::sync::mpsc::channel();
+        assert!(worker.enqueue(move || done.send(()).unwrap()));
+        worker.shutdown();
+        assert_eq!(result.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn save_worker_preserves_fifo_drains_on_drop_and_bounds_queue() {
+        use std::sync::{Arc, Mutex};
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        {
+            let mut worker = SaveWorker::default();
+            let log0 = Arc::clone(&log);
+            let rx0 = Arc::clone(&release_rx);
+            assert!(worker.enqueue(move || {
+                let _ = entered_tx.send(());
+                let _ = rx0.lock().unwrap().recv();
+                log0.lock().unwrap().push(0usize);
+            }));
+            entered_rx.recv().unwrap();
+
+            for i in 1..=SAVE_WORKER_QUEUE_CAPACITY {
+                let log_i = Arc::clone(&log);
+                assert!(
+                    worker.enqueue(move || log_i.lock().unwrap().push(i)),
+                    "queue slot {i} should be accepted"
+                );
+            }
+            assert!(
+                !worker.enqueue(|| {}),
+                "queue beyond capacity must drop rather than block"
+            );
+            release_tx.send(()).unwrap();
+        }
+
+        let recorded = log.lock().unwrap().clone();
+        let expected: Vec<usize> = (0..=SAVE_WORKER_QUEUE_CAPACITY).collect();
+        assert_eq!(recorded, expected);
+    }
+
+    #[test]
+    fn default_log_level_matches_build_profile() {
+        let expected = if cfg!(debug_assertions) {
+            log::LevelFilter::Debug
+        } else {
+            log::LevelFilter::Info
+        };
+        assert_eq!(default_log_level(), expected);
     }
 }

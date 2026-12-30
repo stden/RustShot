@@ -12,22 +12,27 @@ pub fn service_events() {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_event_loop() -> winit::event_loop::EventLoop<()> {
+    use winit::platform::x11::EventLoopBuilderExtX11;
+
+    initialize().unwrap();
+    winit::event_loop::EventLoop::builder()
+        .with_x11()
+        .with_any_thread(true)
+        .build()
+        .unwrap()
+}
+
 #[test]
 fn tray_startup_services_pending_gtk_callbacks_without_blocking() {
-    use winit::event_loop::EventLoop;
     use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
-    use winit::platform::x11::EventLoopBuilderExtX11;
 
     if !crate::desktop_test::run_on_private_display() {
         return;
     }
 
-    initialize().unwrap();
-    let mut event_loop = EventLoop::builder()
-        .with_x11()
-        .with_any_thread(true)
-        .build()
-        .unwrap();
+    let mut event_loop = test_event_loop();
     let mut app = crate::RustShotApp::new().unwrap();
     let completed = std::rc::Rc::new(std::cell::Cell::new(0));
     for _ in 0..2 {

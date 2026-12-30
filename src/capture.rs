@@ -189,11 +189,7 @@ pub(crate) fn ensure_parent_directory(path: &Path) -> Result<(), String> {
 /// Convert an RGBA byte slice into a tightly packed RGB `Vec<u8>` with a single
 /// exact-capacity allocation (`(rgba.len() / 4) * 3` bytes).
 pub fn rgba_to_rgb_bytes(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-    }
-    rgb
+    crate::simd::rgba_to_rgb_bytes(rgba)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -202,9 +198,17 @@ pub fn save_image_optimized(
     path: &Path,
     format: Format,
 ) -> Result<(), String> {
-    use std::io::{BufWriter, Write};
     let file = std::fs::File::create(path).map_err(|e| format!("Failed to create file: {e}"))?;
-    let mut writer = BufWriter::new(file);
+    write_image_optimized_to(image, file, format)
+}
+
+fn write_image_optimized_to<W: std::io::Write>(
+    image: &image::RgbaImage,
+    writer: W,
+    format: Format,
+) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    let mut writer = BufWriter::new(writer);
     match format {
         Format::Png => {
             use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -478,6 +482,39 @@ fn capture_active_window_platform() -> Result<image::RgbaImage, String> {
     capture_window_hwnd(hwnd)
 }
 
+#[cfg(any(windows, test))]
+fn validate_window_capture_rect(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Result<(u32, u32, i32, i32, usize), String> {
+    if right <= left || bottom <= top {
+        return Err("Window has zero or negative size".to_string());
+    }
+    let width = left.abs_diff(right);
+    let height = top.abs_diff(bottom);
+    let Ok(width_i32) = i32::try_from(width) else {
+        return Err("Window dimensions exceed GDI limits".to_string());
+    };
+    let Ok(height_i32) = i32::try_from(height) else {
+        return Err("Window dimensions exceed GDI limits".to_string());
+    };
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Window frame size overflow".to_string())?;
+    Ok((width, height, width_i32, height_i32, byte_len))
+}
+
+#[cfg(any(windows, test))]
+fn validate_window_scanlines(read: i32, requested: i32) -> Result<(), String> {
+    if read != requested {
+        return Err("GetDIBits failed to read window pixels".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::RgbaImage, String> {
@@ -503,22 +540,9 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
             return Err("Failed to get window rect".to_string());
         }
 
-        let (left, top, right, bottom) = (rect.left, rect.top, rect.right, rect.bottom);
-        if right <= left || bottom <= top {
-            return Err("Window has zero or negative size".to_string());
-        }
-        let width = left.abs_diff(right);
-        let height = top.abs_diff(bottom);
-        let Ok(width_i32) = i32::try_from(width) else {
-            return Err("Window dimensions exceed GDI limits".to_string());
-        };
-        let Ok(height_i32) = i32::try_from(height) else {
-            return Err("Window dimensions exceed GDI limits".to_string());
-        };
-        let byte_len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| "Window frame size overflow".to_string())?;
+        let (width, height, width_i32, height_i32, byte_len) =
+            validate_window_capture_rect(rect.left, rect.top, rect.right, rect.bottom)?;
+        let (left, top) = (rect.left, rect.top);
 
         let hdc_screen = GetDC(None);
         if hdc_screen.is_invalid() {
@@ -569,7 +593,7 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
             ..Default::default()
         };
 
-        let mut pixels = vec![0u8; byte_len];
+        let mut pixels = Vec::<u8>::with_capacity(byte_len);
         let scan_lines = GetDIBits(
             hdc_mem,
             hbm,
@@ -586,9 +610,11 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(None, hdc_screen);
 
-        if scan_lines == 0 {
-            return Err("GetDIBits failed to read window pixels".to_string());
-        }
+        validate_window_scanlines(scan_lines, height_i32)?;
+
+        // SAFETY: `GetDIBits` confirmed all `height_i32` scanlines of 32-bpp BGRA
+        // (`byte_len` bytes) were written into `pixels`.
+        pixels.set_len(byte_len);
 
         // Convert BGRA → RGBA and force opaque alpha (GDI 32-bpp BitBlt can leave alpha=0)
         bgra_to_opaque_rgba(&mut pixels);
@@ -637,16 +663,12 @@ fn capture_active_window_platform() -> Result<image::RgbaImage, String> {
 /// ```
 #[allow(dead_code)]
 pub fn bgra_to_rgba(pixels: &mut [u8]) {
-    for chunk in pixels.as_chunks_mut::<4>().0 {
-        chunk.swap(0, 2); // swap B and R
-    }
+    crate::simd::bgra_to_rgba(pixels);
 }
 
 /// Convert GDI BGRA pixels to opaque RGBA, ignoring any incomplete trailing pixel.
 pub fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        *pixel = [pixel[2], pixel[1], pixel[0], 255];
-    }
+    crate::simd::bgra_to_opaque_rgba(pixels);
 }
 
 /// List all available screens as human-readable strings (e.g. `"Screen 0: 1920x1080"`).
@@ -1987,11 +2009,13 @@ mod tests {
 
     #[test]
     fn ensure_parent_directory_nested_tmp_path() {
-        let path = std::path::Path::new("/tmp/rustshot_test_ensure/nested/deep/file.png");
-        let result = ensure_parent_directory(path);
-        assert!(result.is_ok());
-        // Cleanup
-        let _ = std::fs::remove_dir_all("/tmp/rustshot_test_ensure");
+        let dir = std::env::temp_dir().join(format!("rustshot-nested-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("nested/deep/file.png");
+        ensure_parent_directory(&path).unwrap();
+        assert!(path.parent().unwrap().is_dir());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // =========================================================================
@@ -3933,5 +3957,148 @@ mod tests {
             "error should name the portal copy: {err}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn patterned_image(width: u32, height: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([
+                ((x * 17 + y * 31) % 256) as u8,
+                ((x * 53 + y * 11) % 256) as u8,
+                ((x * 97 + y * 7) % 256) as u8,
+                255,
+            ])
+        })
+    }
+
+    #[test]
+    fn write_image_optimized_to_encodes_all_formats_with_valid_headers() {
+        let image = patterned_image(4, 4);
+        for (format, prefix) in [
+            (Format::Png, b"\x89PNG".as_slice()),
+            (Format::Jpg, b"\xFF\xD8".as_slice()),
+            (Format::Bmp, b"BM".as_slice()),
+        ] {
+            let mut out = Vec::new();
+            write_image_optimized_to(&image, &mut out, format).unwrap();
+            assert!(
+                out.starts_with(prefix),
+                "{format:?} output did not start with expected magic bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn write_image_optimized_to_propagates_write_errors_for_all_formats() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pipe broken",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Large enough (> 8 KiB) to exceed BufWriter capacity during encode and on flush.
+        let image = patterned_image(128, 128);
+        for format in [Format::Png, Format::Jpg, Format::Bmp] {
+            let err = write_image_optimized_to(&image, FailingWriter, format).unwrap_err();
+            assert!(err.starts_with("Failed to save screenshot:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn write_image_optimized_to_propagates_flush_errors() {
+        struct FlushFailingWriter(Vec<u8>);
+        impl std::io::Write for FlushFailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+
+        let image = patterned_image(2, 2);
+        let err = write_image_optimized_to(&image, FlushFailingWriter(Vec::new()), Format::Png)
+            .unwrap_err();
+        assert_eq!(err, "Failed to save screenshot: disk full");
+    }
+
+    #[test]
+    fn save_image_optimized_reports_file_creation_error_for_directory_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustshot_dir_target_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = save_image_optimized(&patterned_image(2, 2), &dir, Format::Png).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.starts_with("Failed to create file:"), "{err}");
+    }
+
+    #[test]
+    fn ensure_parent_directory_fails_when_parent_is_a_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustshot_parent_file_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+
+        let err = ensure_parent_directory(&blocker.join("shot.png")).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.starts_with("Failed to create directory:"), "{err}");
+    }
+
+    #[test]
+    fn window_capture_requires_all_requested_scanlines() {
+        assert_eq!(validate_window_scanlines(2, 2), Ok(()));
+        for read in [-1, 0, 1, 3] {
+            assert_eq!(
+                validate_window_scanlines(read, 2).unwrap_err(),
+                "GetDIBits failed to read window pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_window_capture_rect_checks_bounds_and_gdi_limits() {
+        assert_eq!(
+            validate_window_capture_rect(10, 20, 110, 220),
+            Ok((100, 200, 100, 200, 100 * 200 * 4))
+        );
+        for (l, t, r, b) in [
+            (10, 0, 10, 10),
+            (10, 0, 5, 10),
+            (0, 10, 10, 10),
+            (0, 10, 10, 5),
+        ] {
+            assert_eq!(
+                validate_window_capture_rect(l, t, r, b).unwrap_err(),
+                "Window has zero or negative size"
+            );
+        }
+        assert_eq!(
+            validate_window_capture_rect(i32::MIN, 0, 1, 10).unwrap_err(),
+            "Window dimensions exceed GDI limits"
+        );
+        assert_eq!(
+            validate_window_capture_rect(0, i32::MIN, 10, 1).unwrap_err(),
+            "Window dimensions exceed GDI limits"
+        );
     }
 }

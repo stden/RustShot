@@ -303,6 +303,30 @@ fn infer_physical_x_from_vertical_neighbor(
     Some(reference_x + scaled_gap(logical_x_diff, target.logical_width, target.physical_width))
 }
 
+/// Extremes of the logical intervals with a known physical coordinate on one axis.
+struct FallbackBounds {
+    min_end: i64,
+    max_start: i64,
+}
+
+impl FallbackBounds {
+    fn empty() -> Self {
+        Self {
+            min_end: i64::MAX,
+            max_start: i64::MIN,
+        }
+    }
+
+    fn include(&mut self, start: i32, size: u32) {
+        self.min_end = self.min_end.min(logical_end(start, size));
+        self.max_start = self.max_start.max(i64::from(start));
+    }
+
+    fn has_candidate(&self, start: i32, size: u32) -> bool {
+        self.min_end <= i64::from(start) || logical_end(start, size) <= self.max_start
+    }
+}
+
 fn fallback_physical_x(
     inputs: &[ScreenLayoutInput],
     positions: &[Option<i32>],
@@ -470,20 +494,39 @@ fn build_physical_screen_layouts(
             break;
         }
 
+        // A failed lookup costs O(1). Each O(n) nearest-neighbor search resolves
+        // one of at most 2n coordinates, so all fallback sweeps cost O(n²).
+        let mut x_bounds = FallbackBounds::empty();
+        let mut y_bounds = FallbackBounds::empty();
+        for (index, input) in inputs.iter().enumerate() {
+            if physical_x[index].is_some() {
+                x_bounds.include(input.logical_x, input.logical_width);
+            }
+            if physical_y[index].is_some() {
+                y_bounds.include(input.logical_y, input.logical_height);
+            }
+        }
+
         let mut progress = false;
-        for index in 0..len {
+        for (index, input) in inputs.iter().enumerate() {
             let mut newly_resolved = false;
-            if physical_x[index].is_none() {
+            if physical_x[index].is_none()
+                && x_bounds.has_candidate(input.logical_x, input.logical_width)
+            {
                 if let Some(candidate) = fallback_physical_x(inputs, &physical_x, index) {
                     physical_x[index] = Some(candidate);
+                    x_bounds.include(input.logical_x, input.logical_width);
                     progress = true;
                     newly_resolved = physical_y[index].is_some();
                 }
             }
 
-            if physical_y[index].is_none() {
+            if physical_y[index].is_none()
+                && y_bounds.has_candidate(input.logical_y, input.logical_height)
+            {
                 if let Some(candidate) = fallback_physical_y(inputs, &physical_y, index) {
                     physical_y[index] = Some(candidate);
+                    y_bounds.include(input.logical_y, input.logical_height);
                     progress = true;
                     newly_resolved = physical_x[index].is_some();
                 }
@@ -906,11 +949,7 @@ pub fn build_region_from_drag(start: (i32, i32), end: (i32, i32)) -> Option<Regi
 /// plus `O(width + height)` border/crosshair drawing instead of unpacking and
 /// branching over every pixel on the screen.
 pub fn pack_rgba_to_softbuffer(rgba: &[u8]) -> Vec<u32> {
-    rgba.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&[r, g, b, _]| ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
-        .collect()
+    crate::simd::pack_rgba_to_softbuffer(rgba)
 }
 
 /// Minimum packed-background backing bytes for an overlay image.
@@ -957,6 +996,7 @@ fn set_overlay_pixel(
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn restore_overlay_pixel(
     buffer: &mut [u32],
@@ -970,6 +1010,63 @@ fn restore_overlay_pixel(
     let dst_idx = y.saturating_mul(buf_w).saturating_add(x);
     if x < src_w && x < buf_w && src_pixel_idx < packed_background.len() && dst_idx < buffer.len() {
         buffer[dst_idx] = packed_background[src_pixel_idx];
+    }
+}
+
+#[inline]
+fn overlay_column_rows(
+    (src_w, packed_len): (usize, usize),
+    (buf_w, buffer_len): (usize, usize),
+    buf_h: usize,
+    x: usize,
+) -> usize {
+    if x >= src_w || x >= buf_w || buffer_len <= x || packed_len <= x {
+        return 0;
+    }
+    let max_dst = (buffer_len - 1 - x) / buf_w + 1;
+    let max_src = (packed_len - 1 - x) / src_w + 1;
+    buf_h.min(max_dst).min(max_src)
+}
+
+#[inline]
+fn fill_overlay_column(
+    buffer: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    packed_len: usize,
+    src_w: usize,
+    x: usize,
+    color: u32,
+) {
+    let rows = overlay_column_rows((src_w, packed_len), (buf_w, buffer.len()), buf_h, x);
+    let mut dst_idx = x;
+    for _ in 0..rows {
+        buffer[dst_idx] = color;
+        dst_idx = dst_idx.wrapping_add(buf_w);
+    }
+}
+
+#[inline]
+fn restore_overlay_column(
+    buffer: &mut [u32],
+    buf_w: usize,
+    buf_h: usize,
+    packed_background: &[u32],
+    src_w: usize,
+    x: usize,
+) {
+    let rows = overlay_column_rows(
+        (src_w, packed_background.len()),
+        (buf_w, buffer.len()),
+        buf_h,
+        x,
+    );
+    let mut dst_idx = x;
+    let mut src_idx = x;
+    for _ in 0..rows {
+        buffer[dst_idx] = packed_background[src_idx];
+        dst_idx = dst_idx.wrapping_add(buf_w);
+        src_idx = src_idx.wrapping_add(src_w);
     }
 }
 
@@ -1089,6 +1186,8 @@ fn border_geometry(
     }
 }
 
+const RED_CROSSHAIR: u32 = 255 << 16;
+
 fn draw_overlay_primitives(
     buffer: &mut [u32],
     buf_w: usize,
@@ -1161,7 +1260,6 @@ fn draw_overlay_primitives(
             );
         }
     } else if let Some(pos) = current_pos {
-        const RED_CROSSHAIR: u32 = 255 << 16;
         let cx = pos.0 as usize;
         let cy = pos.1 as usize;
 
@@ -1176,11 +1274,7 @@ fn draw_overlay_primitives(
                 RED_CROSSHAIR,
             );
         }
-        if cx < buf_w {
-            for y in 0..buf_h {
-                set_overlay_pixel(buffer, buf_w, packed_len, src_w, cx, y, RED_CROSSHAIR);
-            }
-        }
+        fill_overlay_column(buffer, buf_w, buf_h, packed_len, src_w, cx, RED_CROSSHAIR);
     }
 }
 
@@ -1194,7 +1288,29 @@ pub struct OverlayDamage {
     pub current_pos: Option<(i32, i32)>,
 }
 
+struct CrosshairMotion {
+    old: (usize, usize),
+    new: (usize, usize),
+}
+
 impl OverlayDamage {
+    // Drawing and presentation must agree on which lines moved.
+    fn crosshair_motion(
+        self,
+        start: Option<(i32, i32)>,
+        cursor: Option<(i32, i32)>,
+    ) -> Option<CrosshairMotion> {
+        if self.start_pos.is_some() || start.is_some() {
+            return None;
+        }
+        let (x, y) = self.current_pos?;
+        let (u, v) = cursor?;
+        Some(CrosshairMotion {
+            old: (x as usize, y as usize),
+            new: (u as usize, v as usize),
+        })
+    }
+
     /// Only age one contains the last presented frame. New and older buffers
     /// need the full background and a full presentation.
     fn for_buffer_age(self, age: u8) -> Self {
@@ -1247,6 +1363,50 @@ pub fn update_selection_overlay_frame(
         return;
     }
 
+    // Restore the old row first and paint the new row last. Only a stationary
+    // line needs its old intersection repaired. Straight moves cost O(H) or O(W).
+    if let Some(CrosshairMotion {
+        old: (x, y),
+        new: (u, v),
+    }) = damage.crosshair_motion(start_pos, current_pos)
+    {
+        if y != v && y < buf_h {
+            restore_overlay_row_span(buffer, buf_w, packed_background, src_w, y, (0, buf_w));
+        }
+        if x != u {
+            let rows =
+                |col| overlay_column_rows((src_w, packed_len), (buf_w, buffer.len()), buf_h, col);
+            let (old_rows, new_rows) = (rows(x), rows(u));
+            // Touch both columns while the row is hot. Clipping or a truncated
+            // last row can leave the two columns with different lengths.
+            if old_rows == new_rows {
+                for row in 0..old_rows {
+                    buffer[row * buf_w + x] = packed_background[row * src_w + x];
+                    buffer[row * buf_w + u] = RED_CROSSHAIR;
+                }
+            } else {
+                restore_overlay_column(buffer, buf_w, buf_h, packed_background, src_w, x);
+                fill_overlay_column(buffer, buf_w, buf_h, packed_len, src_w, u, RED_CROSSHAIR);
+            }
+        }
+        if y != v && v < buf_h {
+            fill_overlay_row_span(
+                buffer,
+                buf_w,
+                packed_len,
+                src_w,
+                v,
+                (0, buf_w),
+                RED_CROSSHAIR,
+            );
+        }
+        if (x == u || y == v) && y < buf_h {
+            set_overlay_pixel(buffer, buf_w, packed_len, src_w, x, y, RED_CROSSHAIR);
+        }
+        damage.current_pos = current_pos;
+        return;
+    }
+
     // Restore only the previous frame's drawn pixels from packed_background.
     if let (Some(start), Some(end)) = (damage.start_pos, damage.current_pos) {
         let BorderGeometry {
@@ -1296,11 +1456,7 @@ pub fn update_selection_overlay_frame(
         if cy < buf_h {
             restore_overlay_row_span(buffer, buf_w, packed_background, src_w, cy, (0, buf_w));
         }
-        if cx < buf_w {
-            for y in 0..buf_h {
-                restore_overlay_pixel(buffer, buf_w, packed_background, src_w, cx, y);
-            }
-        }
+        restore_overlay_column(buffer, buf_w, buf_h, packed_background, src_w, cx);
     }
 
     draw_overlay_primitives(
@@ -1443,6 +1599,43 @@ pub fn overlay_present_damage_rects(
         return Vec::new();
     }
 
+    // Horizontal movement leaves the row unchanged, vertical movement the column.
+    // Omitting it keeps the Windows bounding blit confined to the moving strip.
+    if let Some(CrosshairMotion {
+        old: (x, y),
+        new: (u, v),
+    }) = previous_damage.crosshair_motion(start_pos, current_pos)
+    {
+        if y == v {
+            let mut columns = Vec::with_capacity(2);
+            for x in [x, u] {
+                if x < buf_w {
+                    columns.push(softbuffer::Rect {
+                        x: x as u32,
+                        y: 0,
+                        width: NonZeroU32::MIN,
+                        height: full_h,
+                    });
+                }
+            }
+            return columns;
+        }
+        if x == u {
+            let mut rows = Vec::with_capacity(2);
+            for y in [y, v] {
+                if y < buf_h {
+                    rows.push(softbuffer::Rect {
+                        x: 0,
+                        y: y as u32,
+                        width: full_w,
+                        height: NonZeroU32::MIN,
+                    });
+                }
+            }
+            return rows;
+        }
+    }
+
     let mut rects = Vec::with_capacity(8);
     push_primitive_damage_rects(
         &mut rects,
@@ -1533,14 +1726,7 @@ pub fn crop_packed_region(
         let dst_row_start = y * rw;
         let src_row = &packed[src_row_start..src_row_start + rw];
         let dst_row = &mut spare_chunks[dst_row_start..dst_row_start + rw];
-        for (dst_px, &px) in dst_row.iter_mut().zip(src_row.iter()) {
-            *dst_px = [
-                std::mem::MaybeUninit::new((px >> 16) as u8),
-                std::mem::MaybeUninit::new((px >> 8) as u8),
-                std::mem::MaybeUninit::new(px as u8),
-                std::mem::MaybeUninit::new(255),
-            ];
-        }
+        crate::simd::unpack_packed_row_to_opaque_rgba(src_row, dst_row);
     }
     // SAFETY: All `rh * rw * 4` (`total_bytes`) elements in `out` were initialized above.
     unsafe {
@@ -1623,24 +1809,45 @@ fn overlay_frame_interval(refresh_rate_millihertz: Option<u32>) -> Duration {
 #[derive(Debug)]
 struct OverlayRedrawScheduler {
     interval: Duration,
+    monitor_intervals: Vec<Duration>,
     next_frame_at: Option<Instant>,
     // Keep presentation order while testing membership in expected constant time.
     dirty_monitors: Vec<usize>,
-    pending: std::collections::HashSet<usize>,
+    // Dense monitor indices allow direct membership checks without changing order.
+    dirty_flags: Vec<bool>,
 }
 
 impl OverlayRedrawScheduler {
     fn new(interval: Duration) -> Self {
         Self {
             interval,
+            monitor_intervals: Vec::new(),
             next_frame_at: None,
             dirty_monitors: Vec::new(),
-            pending: std::collections::HashSet::new(),
+            dirty_flags: Vec::new(),
         }
     }
 
+    fn set_monitor_interval(&mut self, monitor: usize, interval: Duration) {
+        if monitor >= self.monitor_intervals.len() {
+            self.monitor_intervals.resize(monitor + 1, self.interval);
+        }
+        self.monitor_intervals[monitor] = interval;
+    }
+
+    fn interval_for(&self, monitor: usize) -> Duration {
+        self.monitor_intervals
+            .get(monitor)
+            .copied()
+            .unwrap_or(self.interval)
+    }
+
     fn mark_dirty(&mut self, monitor: usize) {
-        if self.pending.insert(monitor) {
+        if monitor >= self.dirty_flags.len() {
+            self.dirty_flags.resize(monitor + 1, false);
+        }
+        if !self.dirty_flags[monitor] {
+            self.dirty_flags[monitor] = true;
             self.dirty_monitors.push(monitor);
         }
     }
@@ -1651,12 +1858,17 @@ impl OverlayRedrawScheduler {
         {
             return Vec::new();
         }
-        self.next_frame_at = Some(now + self.interval);
-        // A sparse frame should not have to clear a table sized for a past burst.
-        for monitor in &self.dirty_monitors {
-            self.pending.remove(monitor);
-        }
-        std::mem::take(&mut self.dirty_monitors)
+        let due = std::mem::take(&mut self.dirty_monitors);
+        let next_interval = due
+            .iter()
+            .map(|&monitor| {
+                self.dirty_flags[monitor] = false;
+                self.interval_for(monitor)
+            })
+            .min()
+            .unwrap_or(self.interval);
+        self.next_frame_at = Some(now + next_interval);
+        due
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -1696,6 +1908,28 @@ fn next_monitor_surface_size(
     next_surface_size(current, width, height)
 }
 
+fn bounding_damage_rect(rects: &[softbuffer::Rect]) -> Option<softbuffer::Rect> {
+    let first = *rects.first()?;
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_x = first.x.saturating_add(first.width.get());
+    let mut max_y = first.y.saturating_add(first.height.get());
+    for rect in &rects[1..] {
+        min_x = min_x.min(rect.x);
+        min_y = min_y.min(rect.y);
+        max_x = max_x.max(rect.x.saturating_add(rect.width.get()));
+        max_y = max_y.max(rect.y.saturating_add(rect.height.get()));
+    }
+    let width = NonZeroU32::new(max_x.saturating_sub(min_x))?;
+    let height = NonZeroU32::new(max_y.saturating_sub(min_y))?;
+    Some(softbuffer::Rect {
+        x: min_x,
+        y: min_y,
+        width,
+        height,
+    })
+}
+
 fn monitor_present_damage_rects(
     platform: OverlayPlatform,
     previous_damage: OverlayDamage,
@@ -1704,14 +1938,14 @@ fn monitor_present_damage_rects(
     start_pos: Option<(i32, i32)>,
     current_pos: Option<(i32, i32)>,
 ) -> Vec<softbuffer::Rect> {
-    // Win32 presents each damage rectangle with a separate BitBlt. A single
-    // full-frame blit keeps crosshair erasure and drawing in the same update.
-    let previous_damage = if platform == OverlayPlatform::Windows {
-        OverlayDamage::default()
+    let rects = overlay_present_damage_rects(previous_damage, buf_w, buf_h, start_pos, current_pos);
+    if platform == OverlayPlatform::Windows {
+        // Win32 presents each damage rectangle with a separate BitBlt. Collapsing to
+        // one tight bounding box keeps erasing and drawing atomic in a single BitBlt.
+        bounding_damage_rect(&rects).into_iter().collect()
     } else {
-        previous_damage
-    };
-    overlay_present_damage_rects(previous_damage, buf_w, buf_h, start_pos, current_pos)
+        rects
+    }
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1766,13 +2000,12 @@ fn draw_monitor_surface(
     );
     if !damage_rects.is_empty() {
         let _ = buffer.present_with_damage(&damage_rects);
-    }
-
-    #[cfg(windows)]
-    // SAFETY: Flush this thread's GDI blit before the next input event can
-    // overwrite softbuffer's DIB pixels with another crosshair position.
-    unsafe {
-        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+        // SAFETY: Flush this thread's GDI blit before the next input event can
+        // overwrite softbuffer's DIB pixels with another crosshair position.
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+        }
     }
 }
 
@@ -2302,6 +2535,11 @@ impl ApplicationHandler for SelectionApp {
             self.screen_y,
         ) {
             Ok((window, surface, surface_size)) => {
+                let mon_rate = window
+                    .current_monitor()
+                    .and_then(|monitor| monitor.refresh_rate_millihertz());
+                self.redraw_scheduler
+                    .set_monitor_interval(0, overlay_frame_interval(mon_rate));
                 self.surface_size = Some(surface_size);
                 self.damage = OverlayDamage::default();
                 self.window = Some(window);
@@ -2326,6 +2564,11 @@ impl ApplicationHandler for SelectionApp {
             };
             match create_monitor_window_and_surface(event_loop, w, h, x, y) {
                 Ok((window, surface, surface_size)) => {
+                    let mon_rate = window
+                        .current_monitor()
+                        .and_then(|monitor| monitor.refresh_rate_millihertz());
+                    self.redraw_scheduler
+                        .set_monitor_interval(idx + 1, overlay_frame_interval(mon_rate));
                     let mon = &mut self.extra_monitors[idx];
                     mon.surface_size = Some(surface_size);
                     mon.damage = OverlayDamage::default();
@@ -2753,6 +2996,28 @@ fn screen_layout_metadata(screen: &Screen) -> (i32, i32, u32, u32, f32, bool) {
     )
 }
 
+/// Defer a single monitor to ordinary capture. Otherwise hand only the native
+/// identifiers to worker threads and keep each result at its original index.
+#[cfg(any(windows, test))]
+fn pre_capture_monitors<R: Send>(
+    handles: impl ExactSizeIterator<Item = isize>,
+    capture: impl Fn(isize) -> R + Sync,
+) -> Vec<Option<R>> {
+    if handles.len() <= 1 {
+        return Vec::new();
+    }
+    let capture_ref = &capture;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = handles
+            .map(|handle| scope.spawn(move || capture_ref(handle)))
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| Some(worker.join().expect("monitor capture thread panicked")))
+            .collect()
+    })
+}
+
 /// Capture all monitors so the selection overlay can open a native-DPI borderless
 /// window on every screen, allowing the user to start dragging on any monitor.
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2764,12 +3029,27 @@ fn capture_monitors_for_selection() -> Result<(Vec<MonitorCapture>, Vec<Screen>,
     )?;
     let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
     let screen_infos: Vec<_> = screens.iter().map(screen_layout_metadata).collect();
+    #[cfg(windows)]
+    let mut pre_captured = pre_capture_monitors(
+        screens
+            .iter()
+            .map(|screen| screen.display_info.raw_handle.0 as isize),
+        capture_screen_packed_with_origin_win32,
+    );
 
     let (monitor_captures, kept_indices, initial_active) = collect_monitor_captures_with(
         &screen_infos,
         get_cursor_position().ok(),
         cfg!(target_os = "linux"),
-        |idx| capture_screen_packed_with_origin(&screens[idx]),
+        |idx| {
+            #[cfg(windows)]
+            if let Some(Ok((packed, phys_w, phys_h, origin))) =
+                pre_captured.get_mut(idx).and_then(Option::take)
+            {
+                return Ok((packed, phys_w, phys_h, Some(origin)));
+            }
+            capture_screen_packed_with_origin(&screens[idx])
+        },
     )?;
 
     let kept_screens = kept_indices
@@ -4613,6 +4893,64 @@ mod tests {
         assert_eq!(layouts[0].physical_y, 0);
         assert_eq!(layouts[1].physical_x, 0);
         assert_eq!(layouts[1].physical_y, 1080);
+    }
+
+    #[test]
+    fn fallback_bounds_match_full_scan_for_every_resolved_subset() {
+        let intervals = [
+            (i32::MIN, 1),
+            (-20, 20),
+            (-5, 12),
+            (0, 0),
+            (0, 20),
+            (i32::MAX, u32::MAX),
+        ];
+        for mask in 0..(1 << intervals.len()) {
+            let mut bounds = FallbackBounds::empty();
+            for (i, &(start, size)) in intervals.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    bounds.include(start, size);
+                }
+            }
+            for (start, size) in intervals {
+                let expected = intervals.iter().enumerate().any(|(i, &(other, span))| {
+                    mask & (1 << i) != 0
+                        && (logical_end(other, span) <= i64::from(start)
+                            || logical_end(start, size) <= i64::from(other))
+                });
+                assert_eq!(bounds.has_candidate(start, size), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_bounds_use_newly_resolved_neighbors_in_input_order() {
+        let layouts = build_physical_screen_layouts(&[
+            screen_layout((0, 0, 100, 100), (100, 100), true),
+            screen_layout((200, 0, 100, 100), (100, 100), false),
+            screen_layout((50, 200, 70, 100), (70, 100), false),
+            screen_layout((150, 0, 30, 100), (60, 200), false),
+        ])
+        .unwrap();
+        // The third screen overlaps the primary horizontally. Its right neighbor
+        // resolves it in time to scale the last screen's gap from 30 to 60.
+        assert_eq!(layouts[2].physical_x, 50);
+        assert_eq!(layouts[3].physical_x, 180);
+    }
+
+    #[test]
+    fn fallback_revisits_incomplete_screens_when_the_primary_is_last() {
+        // The first screen needs the second screen's Y coordinate. Resolving
+        // the second screen must leave the primary anchored and one Y pending.
+        let layouts = build_physical_screen_layouts(&[
+            screen_layout((200, 10, 50, 50), (50, 50), false),
+            screen_layout((50, 200, 70, 100), (70, 100), false),
+            screen_layout((0, 0, 100, 100), (100, 100), true),
+        ])
+        .unwrap();
+        assert_eq!((layouts[0].physical_x, layouts[0].physical_y), (200, 10));
+        assert_eq!((layouts[1].physical_x, layouts[1].physical_y), (50, 200));
+        assert_eq!((layouts[2].physical_x, layouts[2].physical_y), (0, 0));
     }
 
     // --- fallback_physical_x tests ---
@@ -7663,6 +8001,22 @@ mod tests {
     }
 
     #[test]
+    fn dirty_flags_reset_only_when_presented() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(10);
+        let mut scheduler = OverlayRedrawScheduler::new(interval);
+        scheduler.mark_dirty(2);
+        assert_eq!(scheduler.take_due(now), [2]);
+        for id in [2, 0, 2, 1, 0] {
+            scheduler.mark_dirty(id);
+        }
+        assert!(scheduler.take_due(now).is_empty());
+        assert_eq!(scheduler.dirty_flags, [true; 3]);
+        assert_eq!(scheduler.take_due(now + interval), [2, 0, 1]);
+        assert_eq!(scheduler.dirty_flags, [false; 3]);
+    }
+
+    #[test]
     fn cursor_redraw_deadline_keeps_every_affected_monitor_once() {
         let now = Instant::now();
         let interval = overlay_frame_interval(Some(144_000));
@@ -7863,6 +8217,178 @@ mod tests {
         assert_eq!(
             lines,
             [(0, 3, 20, 1), (2, 0, 1, 10), (0, 6, 20, 1), (8, 0, 1, 10)]
+        );
+    }
+
+    #[test]
+    fn overlay_column_rows_matches_pixel_bounds_for_partial_rows() {
+        // Include zero strides and unequal final rows in both orientations.
+        for src_w in 0..=4 {
+            for buf_w in 0..=4 {
+                for src_len in 0..=13 {
+                    for dst_len in 0..=13 {
+                        for x in 0..=5 {
+                            let expected = (0..4)
+                                .filter(|y| {
+                                    x < src_w
+                                        && x < buf_w
+                                        && y * src_w + x < src_len
+                                        && y * buf_w + x < dst_len
+                                })
+                                .count();
+                            assert_eq!(
+                                overlay_column_rows((src_w, src_len), (buf_w, dst_len), 4, x),
+                                expected,
+                                "column {x}, source {src_len}/{src_w}, destination {dst_len}/{buf_w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(overlay_column_rows((4, 20), (4, 20), 0, 0), 0);
+    }
+
+    #[test]
+    fn crosshair_moves_respect_partial_rows_and_leave_surface_tail_untouched() {
+        let background: Vec<_> = (1..=24).collect();
+        let mut storage = [0xDEADBEEF; 24];
+        for len in [2, 13, 22] {
+            let mut damage = OverlayDamage::default();
+            let frame = &mut storage[1..=len];
+            frame.fill(0xDEADBEEF);
+            for pos in [(0, 1), (4, 1), (3, 3), (0, 3), (0, 0), (2, 2), (5, 0)] {
+                update_selection_overlay_frame(
+                    frame,
+                    5,
+                    3,
+                    &background,
+                    6,
+                    None,
+                    Some(pos),
+                    &mut damage,
+                );
+                for (i, &pixel) in frame.iter().enumerate() {
+                    let (x, y) = (i % 5, i / 5);
+                    let expected = if y >= 3 {
+                        0xDEADBEEF
+                    } else if x == pos.0 as usize || y == pos.1 as usize {
+                        0xFF0000
+                    } else {
+                        background[y * 6 + x]
+                    };
+                    assert_eq!(pixel, expected, "cursor {pos:?}, index {i}, size {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crosshair_axis_motion_leaves_the_stationary_line_untouched() {
+        let bg = [7; 20];
+        for (next, sentinel) in [((3, 1), 5), ((1, 3), 1)] {
+            let mut frame = bg;
+            let mut damage = OverlayDamage::default();
+            update_selection_overlay_frame(
+                &mut frame,
+                5,
+                4,
+                &bg,
+                5,
+                None,
+                Some((1, 1)),
+                &mut damage,
+            );
+            frame[sentinel] = 0xDEADBEEF;
+            update_selection_overlay_frame(&mut frame, 5, 4, &bg, 5, None, Some(next), &mut damage);
+            assert_eq!(frame[sentinel], 0xDEADBEEF);
+            assert_eq!(frame[6], 0xFF0000, "old intersection stays red");
+        }
+    }
+
+    #[test]
+    fn crosshair_motion_matches_full_render_at_clipped_edges() {
+        let bg: Vec<_> = (1..=11).collect();
+        let mut frame = [0; 20];
+        let mut damage = OverlayDamage::default();
+        for y in -1..=4 {
+            for x in -1..=5 {
+                for pos in [(x, y), (2, y), (2, 1), (x, 1), (x, y), (3, 2), (x, y)] {
+                    let mut expected = [0; 20];
+                    render_selection_overlay_frame(&mut expected, 5, 4, &bg, 4, None, Some(pos));
+                    update_selection_overlay_frame(
+                        &mut frame,
+                        5,
+                        4,
+                        &bg,
+                        4,
+                        None,
+                        Some(pos),
+                        &mut damage,
+                    );
+                    assert_eq!(frame, expected, "cursor {pos:?}");
+                    assert_eq!(damage.current_pos, Some(pos));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crosshair_axis_motion_presents_only_the_changed_lines_atomically_on_windows() {
+        let last = OverlayDamage {
+            surface_size: Some((20, 10)),
+            start_pos: None,
+            current_pos: Some((4, 3)),
+        };
+        let bounds = |platform, end| {
+            monitor_present_damage_rects(platform, last, 20, 10, None, Some(end))
+                .into_iter()
+                .map(|r| (r.x, r.y, r.width.get(), r.height.get()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bounds(OverlayPlatform::Other, (7, 3)),
+            [(4, 0, 1, 10), (7, 0, 1, 10)]
+        );
+        assert_eq!(bounds(OverlayPlatform::Windows, (7, 3)), [(4, 0, 4, 10)]);
+        assert_eq!(
+            bounds(OverlayPlatform::Other, (4, 1)),
+            [(0, 3, 20, 1), (0, 1, 20, 1)]
+        );
+        assert_eq!(bounds(OverlayPlatform::Windows, (4, 1)), [(0, 1, 20, 3)]);
+        assert_eq!(bounds(OverlayPlatform::Other, (-1, 3)), [(4, 0, 1, 10)]);
+        assert_eq!(bounds(OverlayPlatform::Other, (20, 3)), [(4, 0, 1, 10)]);
+        assert_eq!(bounds(OverlayPlatform::Other, (4, 10)), [(0, 3, 20, 1)]);
+    }
+
+    #[test]
+    fn crosshair_axis_motion_keeps_full_resize_and_drag_damage() {
+        let last = OverlayDamage {
+            surface_size: Some((20, 10)),
+            start_pos: None,
+            current_pos: Some((4, 3)),
+        };
+        let end = Some((7, 3));
+        let resized = overlay_present_damage_rects(last, 21, 10, None, end);
+        assert_eq!(resized.len(), 1);
+        assert_eq!((resized[0].width.get(), resized[0].height.get()), (21, 10));
+
+        let start = Some((1, 1));
+        let drag = OverlayDamage {
+            start_pos: start,
+            ..last
+        };
+        assert_eq!(
+            overlay_present_damage_rects(last, 20, 10, start, end).len(),
+            6
+        );
+        assert_eq!(
+            overlay_present_damage_rects(drag, 20, 10, None, end).len(),
+            6
+        );
+        assert_eq!(
+            overlay_present_damage_rects(drag, 20, 10, start, end).len(),
+            8
         );
     }
 
@@ -8276,6 +8802,51 @@ mod tests {
     }
 
     #[test]
+    fn redraw_batch_uses_fastest_pending_monitor_then_returns_to_default() {
+        let now = Instant::now();
+        let default = Duration::from_millis(16);
+        let fast = Duration::from_millis(7);
+        let mut scheduler = OverlayRedrawScheduler::new(default);
+        scheduler.set_monitor_interval(3, fast);
+        scheduler.mark_dirty(1);
+        scheduler.mark_dirty(3);
+        assert_eq!(scheduler.take_due(now), [1, 3]);
+        scheduler.mark_dirty(1);
+        assert_eq!(scheduler.deadline(), Some(now + fast));
+        assert_eq!(scheduler.take_due(now + fast), [1]);
+        scheduler.mark_dirty(3);
+        assert_eq!(scheduler.deadline(), Some(now + fast + default));
+    }
+
+    #[test]
+    fn overlay_completion_returns_the_selected_monitor_and_honors_cancellation() {
+        let region = build_region_from_drag((0, 0), (8, 8)).unwrap();
+        for cancelled in [false, true] {
+            let captures = [0, 1]
+                .map(|id| MonitorCapture {
+                    packed_background: vec![id; 64],
+                    width: 8,
+                    height: 8,
+                    origin_x: id as i32 * 8,
+                    origin_y: 0,
+                })
+                .into();
+            let mut app = SelectionApp::with_monitors(captures, 0);
+            app.selected_monitor = 1;
+            app.result = Some(region);
+            app.cancelled = cancelled;
+            let result = finish_selection_overlay(app, SelectionApp::take_selected_monitor_capture);
+            if cancelled {
+                assert_eq!(result.unwrap_err(), "Selection cancelled");
+            } else {
+                let (selected, capture) = result.unwrap();
+                assert_eq!(selected, region);
+                assert_eq!(capture, (vec![1; 64], 8, 8, 1));
+            }
+        }
+    }
+
+    #[test]
     fn overlay_reports_setup_failure_before_cancellation_or_missing_selection() {
         let mut app = SelectionApp::new(Vec::new(), 0, 0, 0, 0);
         app.setup_error = Some("surface unavailable".into());
@@ -8461,6 +9032,10 @@ mod tests {
         #[test]
         fn overlay_resizes_each_surface_and_cancels_on_close() {
             with_overlay(|active, mut app, first, second| {
+                assert_eq!(
+                    app.redraw_scheduler.monitor_intervals.len(),
+                    app.monitor_count()
+                );
                 let size = |width| WindowEvent::Resized(PhysicalSize::new(width, 10));
                 for _ in 0..2 {
                     app.window_event(active, first, size(11));
@@ -9190,5 +9765,126 @@ mod tests {
             inc, full,
             "incremental and full renders must agree for a far out-of-bounds drag end"
         );
+    }
+
+    #[test]
+    fn bounding_damage_rect_collapses_rects_and_windows_drag_damage() {
+        assert!(bounding_damage_rect(&[]).is_none());
+        let r1 = softbuffer::Rect {
+            x: 10,
+            y: 20,
+            width: NonZeroU32::new(30).unwrap(),
+            height: NonZeroU32::new(15).unwrap(),
+        };
+        let r2 = softbuffer::Rect {
+            x: 80,
+            y: 10,
+            width: NonZeroU32::new(20).unwrap(),
+            height: NonZeroU32::new(50).unwrap(),
+        };
+        let single = bounding_damage_rect(&[r1]).unwrap();
+        assert_eq!(
+            (single.x, single.y, single.width.get(), single.height.get()),
+            (10, 20, 30, 15)
+        );
+        let union = bounding_damage_rect(&[r1, r2]).unwrap();
+        assert_eq!(
+            (union.x, union.y, union.width.get(), union.height.get()),
+            (10, 10, 90, 50)
+        );
+
+        let unchanged = OverlayDamage {
+            surface_size: Some((1920, 1080)),
+            start_pos: Some((100, 100)),
+            current_pos: Some((300, 300)),
+        };
+        let damage = |platform, end| {
+            monitor_present_damage_rects(
+                platform,
+                unchanged,
+                1920,
+                1080,
+                Some((100, 100)),
+                Some(end),
+            )
+        };
+        for platform in [OverlayPlatform::Windows, OverlayPlatform::Other] {
+            assert!(damage(platform, (300, 300)).is_empty());
+        }
+        let windows = damage(OverlayPlatform::Windows, (310, 315));
+        let other = damage(OverlayPlatform::Other, (310, 315));
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].width.get() < 1920 && windows[0].height.get() < 1080);
+        assert!(other.len() > 1);
+        let bounds = |r: &softbuffer::Rect| (r.x, r.y, r.width, r.height);
+        assert_eq!(
+            bounds(&windows[0]),
+            bounds(&bounding_damage_rect(&other).unwrap())
+        );
+    }
+
+    #[test]
+    fn redraw_scheduler_honors_per_monitor_refresh_intervals() {
+        let now = Instant::now();
+        let mut scheduler = OverlayRedrawScheduler::new(overlay_frame_interval(Some(60_000)));
+        scheduler.set_monitor_interval(0, overlay_frame_interval(Some(144_000)));
+        scheduler.set_monitor_interval(1, overlay_frame_interval(Some(60_000)));
+
+        scheduler.mark_dirty(1);
+        assert_eq!(scheduler.take_due(now), vec![1]);
+        assert_eq!(
+            scheduler.next_frame_at,
+            Some(now + overlay_frame_interval(Some(60_000)))
+        );
+
+        let later = now + Duration::from_millis(20);
+        scheduler.mark_dirty(0);
+        assert_eq!(scheduler.take_due(later), vec![0]);
+        assert_eq!(
+            scheduler.next_frame_at,
+            Some(later + overlay_frame_interval(Some(144_000)))
+        );
+    }
+
+    #[test]
+    fn redraw_interval_changes_apply_to_the_next_drained_batch() {
+        let now = Instant::now();
+        let default = Duration::from_millis(16);
+        let fast = Duration::from_millis(5);
+        let mut scheduler = OverlayRedrawScheduler::new(default);
+        scheduler.set_monitor_interval(2, fast);
+        scheduler.set_monitor_interval(0, default);
+        scheduler.mark_dirty(2);
+        assert_eq!(scheduler.take_due(now), [2]);
+        scheduler.mark_dirty(2);
+        scheduler.set_monitor_interval(2, default);
+        scheduler.mark_dirty(5);
+        assert_eq!(scheduler.deadline(), Some(now + fast));
+        assert!(scheduler
+            .take_due(now + fast - Duration::from_nanos(1))
+            .is_empty());
+        assert_eq!(scheduler.take_due(now + fast), [2, 5]);
+        scheduler.mark_dirty(0);
+        assert_eq!(scheduler.deadline(), Some(now + fast + default));
+    }
+
+    #[test]
+    fn pre_capture_monitors_defers_single_and_preserves_failed_slots() {
+        let caller = std::thread::current().id();
+        for handles in [&[][..], &[7][..]] {
+            let deferred = pre_capture_monitors(handles.iter().copied(), |_| {
+                panic!("a lone monitor uses ordinary capture")
+            });
+            assert!(deferred.is_empty());
+        }
+        let captures = pre_capture_monitors([10, 20, 30].into_iter(), |x| {
+            assert_ne!(std::thread::current().id(), caller);
+            if x == 20 {
+                Err("offline")
+            } else {
+                Ok(x)
+            }
+        });
+        assert_eq!(captures, [Some(Ok(10)), Some(Err("offline")), Some(Ok(30))]);
     }
 }

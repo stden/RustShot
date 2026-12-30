@@ -134,3 +134,49 @@ fn listed_screen_can_be_captured_in_the_requested_format() {
     let image = image::load_from_memory(&data).unwrap();
     assert_eq!((image.width(), image.height()), (320, 240));
 }
+
+#[test]
+fn invalid_output_extension_exits_without_creating_a_file() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("invalid.gif");
+    let result = headless_command(home.path())
+        .arg("--output")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert_error(result, "Unsupported output extension '.gif'");
+    assert!(!target.exists());
+}
+
+#[test]
+fn listed_screen_supports_inferred_formats_and_rejects_an_invalid_index() {
+    if !support::run_on_private_display() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (extension, expected) in [
+        ("png", image::ImageFormat::Png),
+        ("jpg", image::ImageFormat::Jpeg),
+        ("bmp", image::ImageFormat::Bmp),
+    ] {
+        let path = dir.path().join(format!("capture.{extension}"));
+        let output = Command::new(env!("CARGO_BIN_EXE_RustShot"))
+            .args(["--screen", "0", "--output"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let data = std::fs::read(path).unwrap();
+        assert_eq!(image::guess_format(&data).unwrap(), expected);
+        let captured = image::load_from_memory(&data).unwrap();
+        assert_eq!((captured.width(), captured.height()), (320, 240));
+    }
+    let path = dir.path().join("missing.png");
+    let output = Command::new(env!("CARGO_BIN_EXE_RustShot"))
+        .args(["--screen", "99999", "--output"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_error(output, "Screen index 99999 is out of range");
+    assert!(!path.exists());
+}
