@@ -4076,6 +4076,23 @@ mod tests {
         assert_eq!(fast_out, rgba_to_bgra_bottom_up(&full_rgba, 2, 2));
     }
 
+    /// Re-run the current test alone in a child process and assert it passed.
+    /// Returns `true` in the parent, `false` in the child that does the work.
+    #[cfg(windows)]
+    fn rerun_in_child_process(marker: &str) -> bool {
+        if std::env::var_os(marker).is_some() {
+            return false;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(marker, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        true
+    }
+
     #[cfg(windows)]
     #[test]
     fn recording_guards_release_com_and_media_foundation() {
@@ -4083,15 +4100,7 @@ mod tests {
         use windows::Win32::System::Com::CoGetContextToken;
 
         // MFStartup is process-wide. Other recording tests may hold it open.
-        const CHILD: &str = "RUSTSHOT_GUARD_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let name = std::thread::current().name().unwrap().to_owned();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if rerun_in_child_process("RUSTSHOT_GUARD_TEST_CHILD") {
             return;
         }
 
@@ -4107,6 +4116,45 @@ mod tests {
             assert!(MFAllocateWorkQueue().is_err());
             drop(co);
             assert!(CoGetContextToken().is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gdi_region_capturer_drop_releases_gdi_handles() {
+        use windows::Win32::Graphics::Gdi::{GetObjectType, HGDIOBJ};
+
+        // Run alone: other tests allocate GDI objects in parallel, so a released
+        // handle value may already belong to another object in this process.
+        if rerun_in_child_process("RUSTSHOT_GDI_DROP_TEST_CHILD") {
+            return;
+        }
+        // A Windows test host always has a display. Fail rather than skip the check.
+        let screens = screenshots::Screen::all().unwrap();
+        let screen = screens
+            .first()
+            .expect("Windows reports at least one screen");
+
+        // SAFETY: The capturer owns the bitmap and both DCs. After drop the test
+        // only queries their type, which returns zero for released handles.
+        unsafe {
+            let capturer = GdiRegionCapturer::new(
+                screen.display_info.raw_handle.0 as isize,
+                test_region(0, 0, 64, 64),
+            )
+            .unwrap();
+            // Same use as the lifecycle test: a capture before the release. Its
+            // result is not under test; the lifecycle test tolerates BitBlt errors.
+            let mut dst = vec![0u8; 64 * 64 * 4];
+            let _ = capturer.capture_into(&mut dst, 64, 64, &mut Vec::new());
+            let handles = [capturer.hbm.0, capturer.hdc_mem.0, capturer.hdc_monitor.0];
+            for handle in handles {
+                assert_ne!(GetObjectType(HGDIOBJ(handle)), 0);
+            }
+            drop(capturer);
+            for handle in handles {
+                assert_eq!(GetObjectType(HGDIOBJ(handle)), 0);
+            }
         }
     }
 
@@ -4134,16 +4182,6 @@ mod tests {
                 .is_ok()
             {
                 assert!(scratch.is_empty());
-            }
-
-            let bitmap = exact_capturer.hbm;
-            let memory = exact_capturer.hdc_mem;
-            let monitor = exact_capturer.hdc_monitor;
-            drop(exact_capturer);
-            // GetObjectType returns zero for a released handle.
-            use windows::Win32::Graphics::Gdi::{GetObjectType, HGDIOBJ};
-            for handle in [bitmap.0, memory.0, monitor.0] {
-                assert_eq!(GetObjectType(HGDIOBJ(handle)), 0);
             }
 
             let padded_capturer = GdiRegionCapturer::new(
