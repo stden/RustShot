@@ -389,20 +389,9 @@ pub fn rgba_to_bgra_bottom_up_into(rgba: &[u8], out: &mut [u8], width: u32, heig
     let height_usize = height as usize;
     let required = row_bytes.saturating_mul(height_usize);
     if rgba.len() < required || out.len() < required {
-        let inferred_src_w = width.min((rgba.len() / 4) as u32);
-        let inferred_src_h = if inferred_src_w == 0 {
-            0
-        } else {
-            height.min((rgba.len() / (inferred_src_w as usize * 4)) as u32)
-        };
-        rgba_region_to_bgra_bottom_up_into(
-            rgba,
-            inferred_src_w,
-            inferred_src_h,
-            out,
-            width,
-            height,
-        );
+        // The region copy stops at the first incomplete source row and pads the rest.
+        let source_width = width.min((rgba.len() / 4) as u32);
+        rgba_region_to_bgra_bottom_up_into(rgba, source_width, height, out, width, height);
         return;
     }
 
@@ -3234,6 +3223,15 @@ mod tests {
         assert!(result.unwrap_err().contains("only supported on Windows"));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn validate_recording_start_accepts_max_fps_before_the_platform_check() {
+        assert_eq!(
+            validate_recording_start(crate::settings::MAX_RECORDING_FPS),
+            Err("Recording is only supported on Windows".to_string())
+        );
+    }
+
     #[test]
     fn validate_recording_start_zero_error_mentions_fps() {
         let err = validate_recording_start(0).unwrap_err();
@@ -3878,6 +3876,30 @@ mod tests {
         let src = vec![10u8, 20, 30, 255];
         let mut out = vec![0u8; 2 * 2 * 4];
         rgba_to_bgra_bottom_up_into(&src, &mut out, 2, 2);
+        assert_eq!(
+            out,
+            [0, 0, 0, 255, 0, 0, 0, 255, 30, 20, 10, 255, 0, 0, 0, 255]
+        );
+    }
+
+    #[test]
+    fn rgba_to_bgra_bottom_up_into_keeps_a_partial_source_row() {
+        let src = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255];
+        let mut out = [9u8; 4 * 2 * 4];
+        rgba_to_bgra_bottom_up_into(&src, &mut out, 4, 2);
+
+        let black = [0u8, 0, 0, 255];
+        let bottom_row = [black, black, black, black];
+        let top_row = [[3, 2, 1, 255], [6, 5, 4, 255], [9, 8, 7, 255], black];
+        assert_eq!(out.as_slice(), [bottom_row, top_row].concat().concat());
+    }
+
+    #[test]
+    fn rgba_to_bgra_bottom_up_into_leaves_a_short_output_untouched() {
+        let src = [1u8, 2, 3, 255, 4, 5, 6, 255];
+        let mut out = [9u8; 4];
+        rgba_to_bgra_bottom_up_into(&src, &mut out, 2, 1);
+        assert_eq!(out, [9; 4]);
     }
 
     #[cfg(windows)]

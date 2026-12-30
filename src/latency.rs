@@ -137,14 +137,13 @@ impl RequestTimer {
     }
 
     pub fn pause(&mut self) {
-        if self.is_enabled() && self.paused.is_none() {
-            self.pause_at(Instant::now());
-        }
+        self.pause_with(Instant::now);
     }
 
-    fn pause_at(&mut self, now: Instant) {
+    /// Read the clock only when a pause actually starts.
+    fn pause_with(&mut self, now: impl FnOnce() -> Instant) {
         if self.is_enabled() && self.paused.is_none() {
-            self.paused = Some(now);
+            self.paused = Some(now());
         }
     }
 
@@ -337,6 +336,21 @@ mod tests {
     }
 
     #[test]
+    fn enabled_timing_records_only_the_measured_phase() {
+        let mut timer = RequestTimer::new(true);
+        timer
+            .measure(Phase::Capture, || {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            })
+            .unwrap();
+        let sample = timer.finish().unwrap();
+
+        assert!(sample.duration(Phase::Capture) >= Duration::from_millis(2));
+        assert_eq!(sample.duration(Phase::Clipboard), Duration::ZERO);
+    }
+
+    #[test]
     fn timing_preserves_the_original_operation_error() {
         for enabled in [false, true] {
             let mut timer = RequestTimer::new(enabled);
@@ -350,8 +364,8 @@ mod tests {
     fn total_excludes_paused_human_selection_time() {
         let start = Instant::now();
         let mut timer = RequestTimer::starting_at(Some(start));
-        timer.pause_at(start + Duration::from_millis(4));
-        timer.pause_at(start + Duration::from_millis(5));
+        timer.pause_with(|| start + Duration::from_millis(4));
+        timer.pause_with(|| start + Duration::from_millis(5));
         timer.resume_at(start + Duration::from_millis(104));
         timer.resume_at(start + Duration::from_millis(105));
         let sample = timer.finish_at(start + Duration::from_millis(110)).unwrap();
@@ -363,7 +377,7 @@ mod tests {
     fn finishing_while_paused_excludes_the_remaining_wait() {
         let start = Instant::now();
         let mut timer = RequestTimer::starting_at(Some(start));
-        timer.pause_at(start + Duration::from_millis(3));
+        timer.pause_with(|| start + Duration::from_millis(3));
 
         assert_eq!(
             timer
