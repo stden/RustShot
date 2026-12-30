@@ -521,8 +521,7 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        SRCCOPY,
+        GetDIBits, ReleaseDC, SelectObject, DIB_RGB_COLORS, SRCCOPY,
     };
 
     // SAFETY: Win32 GDI calls (GetWindowRect, BitBlt, GetDIBits) require no special
@@ -580,18 +579,7 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
         );
 
         // Read pixels via GetDIBits
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width_i32,
-                biHeight: -height_i32, // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut bmi = crate::gdi::top_down_bitmap_info(width_i32, height_i32);
 
         let mut pixels = Vec::<u8>::with_capacity(byte_len);
         let scan_lines = GetDIBits(

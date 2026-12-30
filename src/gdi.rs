@@ -2,9 +2,33 @@
 
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateDCW, DeleteDC, GetMonitorInfoW, HBITMAP, HDC, HMONITOR,
-    MONITORINFOEXW,
+    CreateCompatibleBitmap, CreateDCW, DeleteDC, GetMonitorInfoW, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, HBITMAP, HDC, HMONITOR, MONITORINFOEXW,
 };
+
+pub(crate) fn valid_monitor_size(width: i32, height: i32) -> bool {
+    width > 0 && height > 0
+}
+
+/// Request top-down 32-bit pixels for a validated capture rectangle.
+pub(crate) fn top_down_bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: Default::default(),
+    }
+}
 
 /// Read the monitor descriptor used for both screenshot and recording capture.
 ///
@@ -61,6 +85,26 @@ pub(crate) unsafe fn capture_bitmap_or_cleanup(
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteObject};
+
+    #[test]
+    fn capture_header_describes_top_down_bgra() {
+        let header = top_down_bitmap_info(17, 9).bmiHeader;
+        assert_eq!(header.biSize as usize, std::mem::size_of_val(&header));
+        assert_eq!((header.biWidth, header.biHeight), (17, -9));
+        assert_eq!((header.biPlanes, header.biBitCount), (1, 32));
+        assert_eq!(
+            header.biCompression,
+            windows::Win32::Graphics::Gdi::BI_RGB.0
+        );
+    }
+
+    #[test]
+    fn monitor_dimensions_must_both_be_positive() {
+        assert!(valid_monitor_size(1, 1));
+        for (w, h) in [(0, 1), (1, 0), (-1, 1), (1, -1)] {
+            assert!(!valid_monitor_size(w, h));
+        }
+    }
 
     fn two_memory_dcs() -> (HDC, HDC) {
         // SAFETY: CreateCompatibleDC(None) creates a memory DC compatible with the screen.

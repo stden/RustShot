@@ -49,6 +49,19 @@ mod settings_dialog;
 #[cfg(windows)]
 const AUTORUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
+// Keep unit tests away from the real startup key, including calls through sync_autorun.
+#[cfg(windows)]
+static AUTORUN_KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    #[cfg(test)]
+    {
+        format!("Software\\RustShotTestAutorun_{}", std::process::id())
+    }
+    #[cfg(not(test))]
+    {
+        AUTORUN_SUBKEY.to_owned()
+    }
+});
+
 /// Registry value name used by RustShot.
 #[cfg(windows)]
 const AUTORUN_VALUE: &str = "RustShot";
@@ -64,7 +77,7 @@ fn quoted_autorun_command(path: &std::path::Path) -> String {
 #[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn setup_autorun() {
-    setup_autorun_in_key(AUTORUN_SUBKEY, AUTORUN_VALUE, std::env::current_exe());
+    setup_autorun_in_key(&AUTORUN_KEY, AUTORUN_VALUE, std::env::current_exe());
 }
 
 #[cfg(windows)]
@@ -104,7 +117,7 @@ fn setup_autorun_in_key(
 #[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn remove_autorun() {
-    remove_autorun_in_key(AUTORUN_SUBKEY, AUTORUN_VALUE);
+    remove_autorun_in_key(&AUTORUN_KEY, AUTORUN_VALUE);
 }
 
 #[cfg(windows)]
@@ -4685,25 +4698,47 @@ mod tests {
     #[test]
     fn test_autorun_in_temp_registry_key_roundtrip() {
         use windows::core::PCWSTR;
-        use windows::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{
+            RegDeleteKeyW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+        };
 
-        let test_subkey = format!("Software\\RustShotTestAutorun_{}", std::process::id());
-        setup_autorun_in_key(
-            &test_subkey,
-            "RustShotTest",
-            Err(io::Error::new(io::ErrorKind::NotFound, "missing exe")),
-        );
-        setup_autorun_in_key(
-            &test_subkey,
-            "RustShotTest",
-            Ok(PathBuf::from("C:\\Fake\\RustShot.exe")),
-        );
-        remove_autorun_in_key(&test_subkey, "RustShotTest");
-
-        let subkey_wide = settings::wide(&test_subkey);
+        let key = AUTORUN_KEY.as_str();
+        assert_ne!(key, AUTORUN_SUBKEY);
+        let subkey = settings::wide(key);
+        let value = settings::wide(AUTORUN_VALUE);
+        let read = || {
+            let mut data = vec![0u16; 32768];
+            let mut bytes = std::mem::size_of_val(data.as_slice()) as u32;
+            // SAFETY: Names are NUL-terminated and the byte count matches the buffer.
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey.as_ptr()),
+                    PCWSTR(value.as_ptr()),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(data.as_mut_ptr().cast()),
+                    Some(&mut bytes),
+                )
+            };
+            data.truncate(bytes as usize / 2);
+            (status, data)
+        };
+        setup_autorun_in_key(key, AUTORUN_VALUE, Err(io::ErrorKind::NotFound.into()));
+        let missing = read().0;
+        setup_autorun();
+        let written = read();
+        remove_autorun();
+        let removed = read().0;
+        // SAFETY: Only delete the process-specific test key.
         unsafe {
-            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_wide.as_ptr()));
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()));
         }
+        assert_eq!(missing, ERROR_FILE_NOT_FOUND);
+        let expected = format!("\"{}\"", std::env::current_exe().unwrap().display());
+        assert_eq!(written, (ERROR_SUCCESS, settings::wide(&expected)));
+        assert_eq!(removed, ERROR_FILE_NOT_FOUND);
     }
 
     #[test]

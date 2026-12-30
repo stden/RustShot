@@ -87,19 +87,24 @@ pub fn show_settings_dialog_blocking() {
 /// Show the native settings dialog. Re-entry safe; spawns an isolated child
 /// process (falling back to a dedicated thread if spawning fails) so that
 /// `IFileOpenDialog` shell extensions do not permanently bloat the tray process.
+/// Returns whether a new worker was started.
 #[cfg_attr(coverage_nightly, coverage(off))]
-pub fn show_settings_dialog() {
+pub fn show_settings_dialog() -> bool {
     if DIALOG_OPEN.swap(true, Ordering::SeqCst) {
-        return; // already open
+        return false; // already open
     }
 
     std::thread::spawn(|| {
         let _guard = DialogGuard;
         if let Ok(exe) = std::env::current_exe() {
-            if let Ok(mut child) = std::process::Command::new(exe)
-                .env(SETTINGS_DIALOG_ENV_VAR, "1")
-                .spawn()
-            {
+            let mut command = std::process::Command::new(exe);
+            // The test executable must never recursively launch the entire test suite.
+            #[cfg(test)]
+            command.args([
+                "--exact",
+                "settings_dialog::tests::test_is_settings_dialog_child_env",
+            ]);
+            if let Ok(mut child) = command.env(SETTINGS_DIALOG_ENV_VAR, "1").spawn() {
                 let _ = child.wait();
                 return;
             }
@@ -109,6 +114,7 @@ pub fn show_settings_dialog() {
         // this dedicated thread.
         unsafe { run_dialog() };
     });
+    true
 }
 
 /// Create the dialog window and run its message loop (must be called on its own thread).
@@ -860,8 +866,34 @@ mod tests {
 
     // --- DialogGuard ---
 
+    static DIALOG_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn blocking_dialog_releases_guard_on_quit() {
+        let _lock = DIALOG_TEST.lock().unwrap();
+        DIALOG_OPEN.store(true, Ordering::SeqCst);
+        // SAFETY: Quit only this test thread's message loop without user input.
+        unsafe { PostQuitMessage(0) };
+        show_settings_dialog_blocking();
+        assert!(!DIALOG_OPEN.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dialog_worker_starts_and_releases_guard() {
+        let _lock = DIALOG_TEST.lock().unwrap();
+        assert!(!DIALOG_OPEN.load(Ordering::SeqCst));
+        assert!(show_settings_dialog());
+        let start = std::time::Instant::now();
+        while DIALOG_OPEN.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!DIALOG_OPEN.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn dialog_guard_resets_flag_on_drop() {
+        let _lock = DIALOG_TEST.lock().unwrap();
         DIALOG_OPEN.store(true, Ordering::SeqCst);
         {
             let _guard = DialogGuard;
@@ -871,6 +903,7 @@ mod tests {
 
     #[test]
     fn dialog_guard_resets_flag_when_unwinding() {
+        let _lock = DIALOG_TEST.lock().unwrap();
         DIALOG_OPEN.store(true, Ordering::SeqCst);
         let result = std::panic::catch_unwind(|| {
             let _guard = DialogGuard;
@@ -882,8 +915,9 @@ mod tests {
 
     #[test]
     fn show_settings_dialog_returns_early_when_dialog_is_already_open() {
+        let _lock = DIALOG_TEST.lock().unwrap();
         DIALOG_OPEN.store(true, Ordering::SeqCst);
-        show_settings_dialog();
+        assert!(!show_settings_dialog());
         assert!(DIALOG_OPEN.load(Ordering::SeqCst));
         DIALOG_OPEN.store(false, Ordering::SeqCst);
     }

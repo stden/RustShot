@@ -2758,8 +2758,7 @@ fn capture_screen_packed_with_origin_win32(
 ) -> Result<Win32PackedScreenCapture, String> {
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetDeviceCaps, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DESKTOPHORZRES, DESKTOPVERTRES, DIB_RGB_COLORS,
-        SRCCOPY,
+        DESKTOPHORZRES, DESKTOPVERTRES, DIB_RGB_COLORS, SRCCOPY,
     };
 
     // SAFETY: All GDI handles created below (`hdc_monitor`, `hdc_mem`, `hbm`) are checked
@@ -2778,7 +2777,7 @@ fn capture_screen_packed_with_origin_win32(
 
         let phys_w = GetDeviceCaps(Some(hdc_monitor), DESKTOPHORZRES);
         let phys_h = GetDeviceCaps(Some(hdc_monitor), DESKTOPVERTRES);
-        if phys_w <= 0 || phys_h <= 0 {
+        if !crate::gdi::valid_monitor_size(phys_w, phys_h) {
             let _ = DeleteDC(hdc_monitor);
             return Err(format!("Invalid monitor physical size: {phys_w}x{phys_h}"));
         }
@@ -2810,18 +2809,7 @@ fn capture_screen_packed_with_origin_win32(
         let dib_res = if let Err(e) = blt_res {
             Err(e)
         } else {
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: phys_w,
-                    biHeight: -phys_h, // negative = top-down 0xAARRGGBB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
+            let mut bmi = crate::gdi::top_down_bitmap_info(phys_w, phys_h);
             let scan_lines = GetDIBits(
                 hdc_mem,
                 hbm,
@@ -7890,6 +7878,23 @@ mod tests {
             err.contains("GetMonitorInfoW failed"),
             "unexpected error for null HMONITOR: {err}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flush_drains_posted_thread_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PeekMessageW, PostMessageW, MSG, PM_NOREMOVE, WM_APP,
+        };
+        // SAFETY: Create and inspect only this test thread's message queue.
+        unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            PostMessageW(None, WM_APP, Default::default(), Default::default()).unwrap();
+            assert!(PeekMessageW(&mut msg, None, WM_APP, WM_APP, PM_NOREMOVE).as_bool());
+            flush_pending_win32_messages();
+            assert!(!PeekMessageW(&mut msg, None, WM_APP, WM_APP, PM_NOREMOVE).as_bool());
+        }
     }
 
     #[test]

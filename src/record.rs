@@ -4078,6 +4078,40 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn recording_guards_release_com_and_media_foundation() {
+        use windows::Win32::Media::MediaFoundation::{MFAllocateWorkQueue, MFUnlockWorkQueue};
+        use windows::Win32::System::Com::CoGetContextToken;
+
+        // MFStartup is process-wide. Other recording tests may hold it open.
+        const CHILD: &str = "RUSTSHOT_GUARD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        // SAFETY: Both guards live on this fresh thread. Release the work queue
+        // before shutting down Media Foundation, then uninitialize COM last.
+        unsafe {
+            let co = CoGuard::init().unwrap();
+            assert!(CoGetContextToken().is_ok());
+            let mf = MfGuard::startup().unwrap();
+            let queue = MFAllocateWorkQueue().unwrap();
+            MFUnlockWorkQueue(queue).unwrap();
+            drop(mf);
+            assert!(MFAllocateWorkQueue().is_err());
+            drop(co);
+            assert!(CoGetContextToken().is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn test_record_gdi_region_capturer_and_recording_session_lifecycle() {
         let Ok(screens) = screenshots::Screen::all() else {
             return;
@@ -4100,6 +4134,16 @@ mod tests {
                 .is_ok()
             {
                 assert!(scratch.is_empty());
+            }
+
+            let bitmap = exact_capturer.hbm;
+            let memory = exact_capturer.hdc_mem;
+            let monitor = exact_capturer.hdc_monitor;
+            drop(exact_capturer);
+            // GetObjectType returns zero for a released handle.
+            use windows::Win32::Graphics::Gdi::{GetObjectType, HGDIOBJ};
+            for handle in [bitmap.0, memory.0, monitor.0] {
+                assert_eq!(GetObjectType(HGDIOBJ(handle)), 0);
             }
 
             let padded_capturer = GdiRegionCapturer::new(
