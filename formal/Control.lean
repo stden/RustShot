@@ -197,6 +197,40 @@ example :
     let retry := refresh blocked.1 blocked.2.1 "Ctrl+Shift+S" (some desired) (fun _ => true)
     blocked.2.2 = .rejected (.add 4) [] [] ∧ retry.2.2 = .applied desired := by decide
 
+/-! File metadata polling in main.rs. A missing file has no stamp. A file
+without a modification time still has a length. Equal stamps skip parsing,
+so same-length edits with an unchanged timestamp are indistinguishable. -/
+structure FileStamp where
+  modified : Option Nat
+  bytes : Nat
+  deriving DecidableEq, Repr
+
+structure Watch where
+  due : Nat
+  stamp : Option FileStamp
+  deriving DecidableEq, Repr
+
+/-- The Boolean requests a settings reload. Time is in milliseconds. -/
+def pollSettings (w : Watch) (now : Nat) (stamp : Option FileStamp) : Watch × Bool :=
+  if now < w.due then (w, false) else (⟨now + 500, stamp⟩, stamp != w.stamp)
+
+theorem reloadExactly (w : Watch) (now : Nat) (stamp : Option FileStamp) :
+    (pollSettings w now stamp).2 = true ↔ w.due ≤ now ∧ stamp ≠ w.stamp := by
+  unfold pollSettings
+  split <;> simp_all <;> omega
+
+/-- After a rejected edit a successful restore can produce a new stamp.
+If the write fails, retain the stamp of the rejected file. -/
+def afterRestore (w : Watch) (u : Update) (saved : Bool) (stamp : Option FileStamp) : Watch :=
+  match u with
+  | .invalid | .rejected .. => if saved then { w with stamp } else w
+  | _ => w
+
+#guard pollSettings ⟨500, none⟩ 499 (some ⟨none, 3⟩) == (⟨500, none⟩, false)
+#guard pollSettings ⟨500, some ⟨none, 3⟩⟩ 500 none == (⟨1000, none⟩, true)
+#guard (pollSettings (afterRestore ⟨500, none⟩ .invalid true (some ⟨none, 3⟩))
+  500 (some ⟨none, 3⟩)).2 == false
+
 inductive Command where
   | capture | window | folder | toggle | settings | exit
   deriving DecidableEq, Repr
@@ -418,29 +452,32 @@ private def partitionAt (samples : List Nat) (index : Nat) :
   let pivot ← sorted[index]?
   return (sorted.take index, pivot, sorted.drop (index + 1))
 
-/-- Rust selects p95, scans the larger values, then selects the median from
-the inclusive lower side. Together these take O(n) time and O(n) copy space. -/
+/-- Rust selects p95, takes the maximum of the upper tail and selects the
+median strictly below the pivot index unless the input is a singleton. -/
 def summarize (samples : List Nat) : Option (Nat × Nat × Nat × Nat) := do
   let n := samples.length
   let (below, p95, above) ← partitionAt samples (n - n / 20 - 1)
-  let (_, p50, _) ← partitionAt (below ++ [p95]) ((n - 1) / 2)
-  return (n, p50, p95, above.foldl max p95)
+  let p50 ← if below.isEmpty then some p95
+    else (partitionAt below ((n - 1) / 2)).map (·.2.1)
+  return (n, p50, p95, above.max?.getD p95)
 
 theorem nearestRanks (n : Nat) (nonempty : 0 < n) :
     (n - 1) / 2 + 1 = (50 * n + 99) / 100 ∧
     n - n / 20 - 1 + 1 = (95 * n + 99) / 100 ∧
-    (n - 1) / 2 ≤ n - n / 20 - 1 ∧ n - n / 20 - 1 < n := by omega
+    (n = 1 ∨ (n - 1) / 2 < n - n / 20 - 1) ∧ n - n / 20 - 1 < n := by omega
 
 /-- Input lengths for the two selections and maximum scan, excluding the copy.
 This counts elements presented to the primitives, not individual comparisons. -/
 theorem partitionBudget (n : Nat) (nonempty : 0 < n) :
     let rank95 := n - n / 20 - 1
-    n + (rank95 + 1) + (n - rank95 - 1) = 2 * n := by
+    n + rank95 + (n - rank95 - 1) = 2 * n - 1 := by
   dsimp
   omega
 
 #guard summarize [] == none
 #guard summarize [7] == some (1, 7, 7, 7)
+#guard summarize [2, 1] == some (2, 1, 2, 2)
+#guard summarize (List.replicate 21 3) == some (21, 3, 3, 3)
 #guard summarize (List.range 20).reverse == some (20, 9, 18, 19)
 
 end RustShot.Control

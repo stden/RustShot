@@ -51,6 +51,7 @@ mod desktop_test;
 
 #[cfg(windows)]
 mod gdi;
+mod simd;
 
 pub mod capture;
 pub mod cli;

@@ -31,8 +31,7 @@ use crate::selection::Region;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-#[cfg(windows)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// An active screen recording session.
 ///
@@ -226,6 +225,60 @@ pub fn frame_duration_hns(fps: u32) -> i64 {
     10_000_000i64 / fps as i64
 }
 
+/// Compute the exact presentation timestamp in 100-nanosecond units (HNS) for
+/// `frame_index` without accumulating integer-division remainder drift.
+pub fn frame_timestamp_hns(frame_index: i64, fps: u32) -> i64 {
+    if fps == 0 || frame_index <= 0 {
+        return 0;
+    }
+    ((i128::from(frame_index) * 10_000_000) / i128::from(fps)) as i64
+}
+
+/// Monotonic frame pacer that anchors sample timestamps to wall-clock recording
+/// elapsed time and advances past missed slots under overload without drift.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct FramePacer {
+    fps: u32,
+    started_at: Instant,
+    last_slot: Option<i64>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl FramePacer {
+    fn new(fps: u32, started_at: Instant) -> Self {
+        Self {
+            fps,
+            started_at,
+            last_slot: None,
+        }
+    }
+
+    fn next_frame(&mut self, now: Instant) -> (i64, i64, Instant) {
+        let slot = match self.last_slot {
+            None => 0,
+            Some(prev) => {
+                let elapsed_ns = now.saturating_duration_since(self.started_at).as_nanos();
+                let elapsed_slot = ((elapsed_ns * u128::from(self.fps)) / 1_000_000_000) as i64;
+                (prev + 1).max(elapsed_slot)
+            }
+        };
+        self.last_slot = Some(slot);
+        let timestamp_hns = frame_timestamp_hns(slot, self.fps);
+        let next_ts = frame_timestamp_hns(slot + 1, self.fps);
+        let duration_hns = (next_ts - timestamp_hns).max(1);
+        let next_deadline_ns = if self.fps == 0 {
+            0
+        } else {
+            (((slot + 1) as u128) * 1_000_000_000 / u128::from(self.fps)) as u64
+        };
+        (
+            timestamp_hns,
+            duration_hns,
+            self.started_at + Duration::from_nanos(next_deadline_ns),
+        )
+    }
+}
+
 /// Round a dimension up to the nearest even number (H.264 requirement).
 ///
 /// H.264 encoders require even width and height. This rounds odd values up by 1.
@@ -286,23 +339,9 @@ fn validate_capture_region(
 
 /// Convert RGBA (top-down) to BGRA bottom-up (WMF RGB32 format).
 ///
-/// Two-pass: memcpy rows in reverse order, then swap R↔B in place.
-///
-/// Algorithm:
-/// 1. Allocate an output buffer of identical size.
-/// 2. Copy each source row into the mirrored destination row so the image
-///    becomes bottom-up.
-/// 3. Walk the output buffer in 4-byte pixels and swap red with blue.
-/// 4. Preserve green and alpha unchanged.
-///
-/// The two-pass approach keeps the code simple and avoids having to reason
-/// about overlapping writes while rows are being reversed.
-///
-/// Possible improvements:
-/// - Fuse the row flip and channel swap into one pass if profiling shows the
-///   extra memory traversal to be significant.
-/// - Reuse a caller-provided scratch buffer to reduce allocations during long
-///   recording sessions.
+/// Write each row directly to its mirrored destination, swapping red and
+/// blue while preserving green and alpha. The row converter uses SIMD when
+/// available and handles the remaining pixels with a scalar loop.
 ///
 /// # Examples
 ///
@@ -379,14 +418,7 @@ pub fn rgba_to_bgra_bottom_up_into(rgba: &[u8], out: &mut [u8], width: u32, heig
 
 #[inline]
 fn rgba_row_to_bgra(source: &[u8], destination: &mut [u8]) {
-    for (src, dst) in source
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(destination.as_chunks_mut::<4>().0.iter_mut())
-    {
-        *dst = [src[2], src[1], src[0], src[3]];
-    }
+    crate::simd::rgba_row_to_bgra(source, destination);
 }
 
 #[inline]
@@ -473,8 +505,8 @@ pub fn rgba_region_to_bgra_bottom_up_into(
     else {
         return;
     };
-    // The tight conversion reads contiguous rows with the destination stride.
-    if src_width == dst_width && src_height >= dst_height && rgba.len() >= total_dst_bytes {
+    // The full-frame converter advances both buffers by the destination stride.
+    if src_width == dst_width && copy_h == dst_height as usize && rgba.len() >= total_dst_bytes {
         rgba_to_bgra_bottom_up_into(rgba, out, dst_width, dst_height);
         return;
     }
@@ -948,17 +980,114 @@ fn capture_recording_area(
         .map_err(|e| format!("Failed to capture area: {e}"))
 }
 
-/// Perform the actual Media Foundation recording loop.
+/// RAII guard raising Windows multimedia timer resolution to `period_ms`
+/// while a recording loop is active so `recv_timeout` sleeps stay accurate.
+#[cfg(windows)]
+struct TimerPeriodGuard {
+    period_ms: Option<u32>,
+}
+
+#[cfg(windows)]
+impl TimerPeriodGuard {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    unsafe fn request(period_ms: u32) -> Self {
+        use windows::Win32::Media::{timeBeginPeriod, TIMERR_NOERROR};
+        let active = timeBeginPeriod(period_ms) == TIMERR_NOERROR;
+        Self {
+            period_ms: active.then_some(period_ms),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        if let Some(period_ms) = self.period_ms.take() {
+            unsafe {
+                let _ = windows::Win32::Media::timeEndPeriod(period_ms);
+            }
+        }
+    }
+}
+
+/// Inspect a COM object's live reference count via `AddRef`/`Release` without changing it.
+#[cfg(windows)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+unsafe fn com_ref_count<T: windows::core::Interface>(obj: &T) -> u32 {
+    let vtbl = obj.assume_vtable::<windows::core::IUnknown>();
+    let raw = obj.as_raw();
+    let _ = (vtbl.AddRef)(raw);
+    (vtbl.Release)(raw)
+}
+
+#[cfg(windows)]
+const MAX_POOLED_SAMPLES: usize = 8;
+
+/// Reuses `IMFSample` + `IMFMediaBuffer` allocations across recording frames
+/// once Media Foundation releases its external references to earlier samples.
+#[cfg(windows)]
+struct SamplePool {
+    frame_bytes: usize,
+    samples: Vec<windows::Win32::Media::MediaFoundation::IMFSample>,
+}
+
+#[cfg(windows)]
+impl SamplePool {
+    fn new(frame_bytes: usize) -> Self {
+        Self {
+            frame_bytes,
+            samples: Vec::with_capacity(MAX_POOLED_SAMPLES),
+        }
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    unsafe fn acquire(
+        &mut self,
+    ) -> Result<
+        (
+            windows::Win32::Media::MediaFoundation::IMFSample,
+            windows::Win32::Media::MediaFoundation::IMFMediaBuffer,
+        ),
+        String,
+    > {
+        use windows::Win32::Media::MediaFoundation::{MFCreateMemoryBuffer, MFCreateSample};
+
+        for sample in &self.samples {
+            if com_ref_count(sample) == 1 {
+                if let Ok(buffer) = sample.GetBufferByIndex(0) {
+                    if com_ref_count(&buffer) == 2 {
+                        return Ok((sample.clone(), buffer));
+                    }
+                }
+            }
+        }
+
+        let buffer = MFCreateMemoryBuffer(self.frame_bytes as u32)
+            .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+        let sample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| format!("AddBuffer: {e}"))?;
+        if self.samples.len() < MAX_POOLED_SAMPLES {
+            self.samples.push(sample.clone());
+        }
+        Ok((sample, buffer))
+    }
+}
+
+#[cfg(windows)]
+const FRAME_RING_SLOTS: usize = 3;
+
+/// Perform the actual Media Foundation recording with pipelined capture and encode threads.
 ///
 /// # Safety
 ///
-/// Caller must ensure COM has **not** been initialised on this thread yet
-/// (this function does it via [`CoGuard`]).  All COM pointers are released
-/// inside the inner closure before `CoGuard`/`MfGuard` drop.
+/// Caller must be free to spawn the encoder thread (which owns COM and Media
+/// Foundation initialization via [`CoGuard`]/[`MfGuard`]).
 #[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 unsafe fn wmf_record(
-    output_path: &PathBuf,
+    output_path: &Path,
     screen_x: i32,
     screen_y: i32,
     region: Region,
@@ -968,94 +1097,172 @@ unsafe fn wmf_record(
     use screenshots::Screen;
     use windows::core::PCWSTR;
 
-    let _co = CoGuard::init()?;
-    let _mf = MfGuard::startup()?;
+    // Find the screen by its origin before creating the output MP4 file.
+    let screens = Screen::all().map_err(|e| format!("Failed to get screens: {e}"))?;
+    let screen = screens
+        .into_iter()
+        .find(|s| s.display_info.x == screen_x && s.display_info.y == screen_y)
+        .ok_or_else(|| format!("Screen at ({screen_x},{screen_y}) not found"))?;
+    // Windows reports display mode dimensions in physical pixels.
+    validate_capture_region(
+        region,
+        screen.display_info.width,
+        screen.display_info.height,
+    )?;
 
-    // Release all Media Foundation COM objects before shutting down MF/COM.
-    let result = (|| -> Result<PathBuf, String> {
-        // Find the screen by its origin before creating the output MP4 file
-        let screens = Screen::all().map_err(|e| format!("Failed to get screens: {e}"))?;
-        let screen = screens
-            .into_iter()
-            .find(|s| s.display_info.x == screen_x && s.display_info.y == screen_y)
-            .ok_or_else(|| format!("Screen at ({screen_x},{screen_y}) not found"))?;
-        // display-info reports the Windows display mode dimensions in pixels.
-        validate_capture_region(
-            region,
-            screen.display_info.width,
-            screen.display_info.height,
-        )?;
+    // Ensure even dimensions and >= MIN_H264_DIMENSION (H.264 MFT requirement).
+    let width = encoded_dimension(region.physical_width);
+    let height = encoded_dimension(region.physical_height);
+    let frame_bytes = (width as usize) * (height as usize) * 4;
 
-        // Ensure even dimensions and >= MIN_H264_DIMENSION (H.264 MFT requirement)
-        let width = encoded_dimension(region.physical_width);
-        let height = encoded_dimension(region.physical_height);
+    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(FRAME_RING_SLOTS);
+    let (filled_tx, filled_rx) = mpsc::sync_channel::<(Vec<u8>, i64, i64)>(FRAME_RING_SLOTS);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
-        let path_wide = crate::settings::wide(&output_path.to_string_lossy());
-        let pcwstr = PCWSTR(path_wide.as_ptr());
+    for _ in 0..FRAME_RING_SLOTS {
+        let _ = free_tx.send(vec![0u8; frame_bytes]);
+    }
 
-        let (sink_writer, video_idx) = create_configured_sink_writer(pcwstr, width, height, fps)?;
+    let path_wide = crate::settings::wide(&output_path.to_string_lossy());
+    let encoder_free_tx = free_tx.clone();
+    let encoder_handle = thread::Builder::new()
+        .name("wmf-encoder".into())
+        .spawn(move || -> Result<(), String> {
+            let _co = match CoGuard::init() {
+                Ok(co) => co,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.clone()));
+                    return Err(e);
+                }
+            };
+            let _mf = match MfGuard::startup() {
+                Ok(mf) => mf,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.clone()));
+                    return Err(e);
+                }
+            };
 
-        let frame_duration_hns = frame_duration_hns(fps);
-        let frame_interval = Duration::from_secs(1) / fps;
+            // Release all Media Foundation COM objects before `_mf`/`_co` drop.
+            let pcwstr = PCWSTR(path_wide.as_ptr());
+            let (sink_writer, video_idx) =
+                match create_configured_sink_writer(pcwstr, width, height, fps) {
+                    Ok(writer) => writer,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.clone()));
+                        return Err(e);
+                    }
+                };
+            let _ = ready_tx.send(Ok(()));
 
-        let gdi_capturer =
-            GdiRegionCapturer::new(screen.display_info.raw_handle.0 as isize, region).ok();
-        let mut frame_index = 0i64;
-        let frame_bytes = (width as usize) * (height as usize) * 4;
-        let mut scratch_bgra = Vec::new();
+            let mut pool = SamplePool::new(frame_bytes);
+            let mut frame_index = 0i64;
+            while let Ok((buf, timestamp_hns, duration_hns)) = filled_rx.recv() {
+                let write_res = match pool.acquire() {
+                    Ok((sample, buffer)) => {
+                        let fill_res = fill_locked_media_buffer_with(&buffer, frame_bytes, |dst| {
+                            dst.copy_from_slice(&buf);
+                            Ok(())
+                        });
+                        // Recycle buffer immediately so the capture thread does not wait on encode.
+                        let _ = encoder_free_tx.try_send(buf);
+                        fill_res.and_then(|()| {
+                            submit_prepared_sample(
+                                &sink_writer,
+                                video_idx,
+                                &sample,
+                                timestamp_hns,
+                                duration_hns,
+                            )
+                        })
+                    }
+                    Err(e) => {
+                        let _ = encoder_free_tx.try_send(buf);
+                        Err(e)
+                    }
+                };
+                if let Err(e) = write_res {
+                    log::warn!("Failed to write recording frame {frame_index}: {e}");
+                }
+                frame_index += 1;
+            }
 
-        loop {
-            let t0 = std::time::Instant::now();
-            let timestamp_hns = frame_index * frame_duration_hns;
+            sink_writer
+                .Finalize()
+                .map_err(|e| format!("Finalize: {e}"))?;
+            Ok(())
+        })
+        .map_err(|e| format!("Failed to start recording encoder thread: {e}"))?;
 
-            let write_res = write_video_sample_with(
-                &sink_writer,
-                video_idx,
-                frame_bytes,
-                timestamp_hns,
-                frame_duration_hns,
-                |dst_bgra| {
-                    if let Some(ref capturer) = gdi_capturer {
-                        capturer.capture_into(dst_bgra, width, height, &mut scratch_bgra)
-                    } else {
-                        let captured = capture_recording_area(&screen, region)?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            drop(filled_tx);
+            let _ = encoder_handle.join();
+            return Err(e);
+        }
+        Err(_) => {
+            drop(filled_tx);
+            let _ = encoder_handle.join();
+            return Err("Recording encoder thread terminated before ready".to_string());
+        }
+    }
+
+    let _timer_period = TimerPeriodGuard::request(1);
+    let gdi_capturer =
+        GdiRegionCapturer::new(screen.display_info.raw_handle.0 as isize, region).ok();
+    let mut scratch_bgra = Vec::new();
+    let mut pacer = FramePacer::new(fps, Instant::now());
+
+    loop {
+        let (timestamp_hns, duration_hns, next_deadline) = pacer.next_frame(Instant::now());
+        match free_rx.try_recv() {
+            Ok(mut buf) => {
+                let capture_res = if let Some(ref capturer) = gdi_capturer {
+                    capturer.capture_into(&mut buf, width, height, &mut scratch_bgra)
+                } else {
+                    capture_recording_area(&screen, region).map(|captured| {
                         rgba_region_to_bgra_bottom_up_into(
                             captured.as_raw(),
                             captured.width(),
                             captured.height(),
-                            dst_bgra,
+                            &mut buf,
                             width,
                             height,
                         );
-                        Ok(())
+                    })
+                };
+                match capture_res {
+                    Ok(()) => {
+                        if filled_tx.send((buf, timestamp_hns, duration_hns)).is_err() {
+                            break;
+                        }
                     }
-                },
-            );
-
-            match write_res {
-                Ok(()) => {
-                    frame_index += 1;
-                }
-                Err(e) => {
-                    log::warn!("Failed to capture/write frame {frame_index}: {e}");
+                    Err(e) => {
+                        log::warn!("Failed to capture frame at {timestamp_hns}: {e}");
+                        let _ = free_tx.send(buf);
+                    }
                 }
             }
-
-            let wait = frame_interval.saturating_sub(t0.elapsed());
-            match stop_rx.recv_timeout(wait) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => break,
         }
 
-        sink_writer
-            .Finalize()
-            .map_err(|e| format!("Finalize: {e}"))?;
+        let wait = next_deadline.saturating_duration_since(Instant::now());
+        match stop_rx.recv_timeout(wait) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 
-        Ok(output_path.to_owned())
-    })();
-
-    result
+    drop(filled_tx);
+    drop(free_tx);
+    drop(free_rx);
+    match encoder_handle.join() {
+        Ok(Ok(())) => Ok(output_path.to_owned()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("Recording encoder thread panicked".to_string()),
+    }
 }
 
 /// Pack two u32 values into a single u64 (hi in upper 32 bits, lo in lower 32).
@@ -1101,6 +1308,27 @@ where
     Ok(())
 }
 
+#[cfg(windows)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+unsafe fn submit_prepared_sample(
+    sink_writer: &windows::Win32::Media::MediaFoundation::IMFSinkWriter,
+    stream_index: u32,
+    sample: &windows::Win32::Media::MediaFoundation::IMFSample,
+    timestamp_hns: i64,
+    duration_hns: i64,
+) -> Result<(), String> {
+    sample
+        .SetSampleTime(timestamp_hns)
+        .map_err(|e| format!("SetSampleTime: {e}"))?;
+    sample
+        .SetSampleDuration(duration_hns)
+        .map_err(|e| format!("SetSampleDuration: {e}"))?;
+    sink_writer
+        .WriteSample(stream_index, sample)
+        .map_err(|e| format!("WriteSample: {e}"))?;
+    Ok(())
+}
+
 /// Write one video frame to the sink writer by filling the locked `IMFMediaBuffer`
 /// directly in-place (avoiding an intermediate full-frame `Vec<u8>` allocation and `memcpy`).
 ///
@@ -1108,7 +1336,7 @@ where
 ///
 /// Requires a valid, initialised `IMFSinkWriter` obtained from an active
 /// Media Foundation session.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 unsafe fn write_video_sample_with<F>(
     sink_writer: &windows::Win32::Media::MediaFoundation::IMFSinkWriter,
@@ -1132,17 +1360,13 @@ where
     sample
         .AddBuffer(&buffer)
         .map_err(|e| format!("AddBuffer: {e}"))?;
-    sample
-        .SetSampleTime(timestamp_hns)
-        .map_err(|e| format!("SetSampleTime: {e}"))?;
-    sample
-        .SetSampleDuration(duration_hns)
-        .map_err(|e| format!("SetSampleDuration: {e}"))?;
-    sink_writer
-        .WriteSample(stream_index, &sample)
-        .map_err(|e| format!("WriteSample: {e}"))?;
-
-    Ok(())
+    submit_prepared_sample(
+        sink_writer,
+        stream_index,
+        &sample,
+        timestamp_hns,
+        duration_hns,
+    )
 }
 
 #[cfg(test)]
@@ -3913,5 +4137,97 @@ mod tests {
             rgba_to_bgra_bottom_up_padded_into(&[], &mut [], (2, 2), (u32::MAX, u32::MAX)),
             Err("Encoder frame size overflow".to_string())
         );
+    }
+
+    #[test]
+    fn frame_pacer_distributes_fractional_ticks_across_early_calls() {
+        let start = Instant::now();
+        let mut pacer = FramePacer::new(3, start);
+        for (timestamp, duration, deadline_ns) in [
+            (0, 3_333_333, 333_333_333),
+            (3_333_333, 3_333_333, 666_666_666),
+            (6_666_666, 3_333_334, 1_000_000_000),
+        ] {
+            assert_eq!(
+                pacer.next_frame(start),
+                (
+                    timestamp,
+                    duration,
+                    start + Duration::from_nanos(deadline_ns)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn frame_pacer_zero_fps_returns_minimum_duration_without_waiting() {
+        let start = Instant::now();
+        let mut pacer = FramePacer::new(0, start);
+        assert_eq!(pacer.next_frame(start), (0, 1, start));
+    }
+
+    #[test]
+    fn frame_timestamp_and_pacer_prevent_cumulative_and_overload_drift() {
+        assert_eq!(frame_timestamp_hns(0, 30), 0);
+        assert_eq!(frame_timestamp_hns(-1, 30), 0);
+        assert_eq!(frame_timestamp_hns(10, 0), 0);
+        assert_eq!(frame_timestamp_hns(30, 30), 10_000_000);
+        assert_eq!(frame_timestamp_hns(1, 30), 333_333);
+        assert_eq!(frame_timestamp_hns(3, 30), 1_000_000);
+
+        let start = Instant::now();
+        let mut pacer = FramePacer::new(30, start);
+        let (t0, d0, dl0) = pacer.next_frame(start);
+        assert_eq!((t0, d0), (0, 333_333));
+        assert_eq!(dl0, start + Duration::from_nanos(33_333_333));
+
+        // Overload: jump cleanly to the elapsed wall-clock slot without duplicating timestamps.
+        let (t_jump, d_jump, dl_jump) = pacer.next_frame(start + Duration::from_millis(105));
+        assert_eq!((t_jump, d_jump), (1_000_000, 333_333));
+        assert_eq!(dl_jump, start + Duration::from_nanos(133_333_333));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sample_pool_skips_buffers_still_held_by_the_encoder() {
+        use windows::core::Interface;
+        // SAFETY: COM and Media Foundation outlive the pool and all frame references.
+        unsafe {
+            let _co = CoGuard::init().unwrap();
+            let _mf = MfGuard::startup().unwrap();
+            let mut pool = SamplePool::new(64);
+            let (sample, held_buffer) = pool.acquire().unwrap();
+            let original = held_buffer.as_raw();
+            drop(sample);
+
+            let in_flight: Vec<_> = (0..MAX_POOLED_SAMPLES)
+                .map(|_| pool.acquire().unwrap())
+                .collect();
+            assert!(in_flight.iter().all(|(_, buf)| buf.as_raw() != original));
+            assert_eq!(pool.samples.len(), MAX_POOLED_SAMPLES);
+
+            drop(held_buffer);
+            let (_, reused) = pool.acquire().unwrap();
+            assert_eq!(reused.as_raw(), original);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sample_pool_reuses_released_sample_and_buffer_across_frames() {
+        use windows::core::Interface;
+        unsafe {
+            let _co = CoGuard::init().unwrap();
+            let _mf = MfGuard::startup().unwrap();
+            let mut pool = SamplePool::new(64);
+            let (s1, b1) = pool.acquire().unwrap();
+            let raw_sample_1 = s1.as_raw();
+            let raw_buf_1 = b1.as_raw();
+            drop((s1, b1));
+
+            let (s2, b2) = pool.acquire().unwrap();
+            assert_eq!(s2.as_raw(), raw_sample_1);
+            assert_eq!(b2.as_raw(), raw_buf_1);
+        }
     }
 }

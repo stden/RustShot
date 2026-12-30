@@ -264,23 +264,84 @@ def configureWriter (works : Writer → Bool) : Option Writer :=
   [.lowLatency true, .lowLatency false, .defaults].find? works
 
 def durationHns (fps : Nat) := 10000000 / fps
-def sampleTime (fps written : Nat) := written * durationHns fps
+def sampleTime (fps slot : Nat) := slot * 10000000 / fps
 
-/-- Each attempt costs O(1) scheduling work. Successful writes alone advance
-the timestamp. The wait is in nanoseconds and saturates at zero. A stop message
-or disconnected control pipe causes finalization, a timeout starts another frame. -/
-def afterAttempt (fps written elapsedNs : Nat) (success stopOrDisconnect : Bool) :=
-  (written + (if success then 1 else 0), 1000000000 / fps - elapsedNs, stopOrDisconnect)
+/-- FramePacer advances on each attempt, even if capture drops the frame.
+Skipping missed slots costs O(1) regardless of how late the caller is. -/
+def nextSlot (fps : Nat) (last : Option Nat) (elapsedNs : Nat) :=
+  match last with
+  | none => 0
+  | some prev => max (prev + 1) (elapsedNs * fps / 1000000000)
 
-theorem timestamp_step (fps n : Nat) :
-    sampleTime fps (n + 1) = sampleTime fps n + durationHns fps := by
-  simp [sampleTime, Nat.add_mul]
+structure Timing where
+  slot : Nat
+  timestamp : Nat
+  duration : Nat
+  deadlineNs : Nat
+
+def pace (fps : Nat) (last : Option Nat) (elapsedNs : Nat) : Timing :=
+  let slot := nextSlot fps last elapsedNs
+  let t := sampleTime fps slot
+  ⟨slot, t, max 1 (sampleTime fps (slot + 1) - t), (slot + 1) * 1000000000 / fps⟩
+
+theorem catches_up (fps prev elapsed : Nat) :
+    prev < nextSlot fps (some prev) elapsed ∧
+    elapsed * fps / 1000000000 ≤ nextSlot fps (some prev) elapsed := by
+  simp only [nextSlot]
+  omega
+
+theorem whole_seconds (fps seconds : Nat) (positive : 0 < fps) :
+    sampleTime fps (seconds * fps) = seconds * 10000000 := by
+  unfold sampleTime
+  rw [Nat.mul_right_comm, Nat.mul_div_cancel _ positive]
+
+theorem timestamp_step (fps n : Nat) (valid : 0 < fps ∧ fps ≤ 240) :
+    sampleTime fps n < sampleTime fps (n + 1) := by
+  unfold sampleTime
+  apply (Nat.le_div_iff_mul_le valid.1).mpr
+  have h := Nat.div_mul_le_self (n * 10000000) fps
+  rw [Nat.succ_mul, Nat.succ_mul]
+  omega
+
+/-- Three reusable capture buffers. A failed capture returns its slot.
+The encoder returns a slot after copying, even if submission fails. -/
+inductive RingEvent where | captured | captureFailed | recycled
+
+def pendingAfter (pending : Nat) : RingEvent → Nat
+  | .captured => min 3 (pending + 1)
+  | .captureFailed => pending
+  | .recycled => pending - 1
+
+theorem bounded_ring (n : Nat) (h : n ≤ 3) (events : List RingEvent) :
+    events.foldl pendingAfter n ≤ 3 := by
+  induction events generalizing n with
+  | nil => exact h
+  | cons event rest ih =>
+    apply ih
+    cases event <;> simp only [pendingAfter] <;> omega
+
+/-- Model successful pool allocation and externally observed reference counts.
+The buffer count includes the temporary reference acquired for the check. -/
+inductive Acquisition where | reuse (index : Nat) | cacheNew | temporary
+  deriving DecidableEq
+
+def acquire (references : List (Nat × Option Nat)) : Acquisition :=
+  match references.findIdx? (· == (1, some 2)) with
+  | some i => .reuse i
+  | none => if references.length < 8 then .cacheNew else .temporary
+
+#guard acquire [(1, none), (1, some 3), (1, some 2)] == .reuse 2
+#guard acquire (List.replicate 8 (2, some 2)) == .temporary
+#guard [RingEvent.captured, .captureFailed, .recycled].foldl pendingAfter 0 == 0
 
 example : validateStart 241 false = some .excessiveFps := by decide
 example : configureWriter (· != .lowLatency true) = some (.lowLatency false) := by decide
 example : packPair 1920 1080 = 0x78000000438 := by decide
-example : sampleTime 30 3 = 999999 := by decide
-example : afterAttempt 60 8 20000000 false false = (8, 0, false) := by decide
+example : sampleTime 30 3 = 1000000 := by decide
+#guard nextSlot 30 none 1000000000 == 0
+#guard nextSlot 30 (some 2) 1000000000 == 30
+#guard nextSlot 30 (some 2) 0 == 3
+#guard (pace 30 (some 1) 0).duration == 333334
 
 /-! ## Linux selection pipe (selection_clipboard.rs) -/
 

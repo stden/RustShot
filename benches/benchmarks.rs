@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use rustshot::capture::{self, Format};
 use rustshot::cli;
+use rustshot::latency;
 use rustshot::record;
 use rustshot::selection;
 use rustshot::settings::{self, Settings};
@@ -1726,39 +1727,41 @@ fn bench_build_physical_screen_layouts(c: &mut Criterion) {
 
 fn bench_padded_recording_region(c: &mut Criterion) {
     let mut group = c.benchmark_group("padded_recording_region");
-    let src_w = 1919u32;
-    let src_h = 1079u32;
-    let dst_w = 1920u32;
-    let dst_h = 1080u32;
-    let src = patterned_bytes((src_w * src_h * 4) as usize);
-    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+    // Exercise minimum encoder dimensions on both axes, one axis, and neither.
+    for (src_w, src_h) in [(31, 17), (31, 719), (1279, 719), (1919, 1079)] {
+        let dst_w = record::encoded_dimension(src_w);
+        let dst_h = record::encoded_dimension(src_h);
+        let dimensions = format!("{src_w}x{src_h}_to_{dst_w}x{dst_h}");
+        let src = patterned_bytes((src_w * src_h * 4) as usize);
+        let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+        group.throughput(Throughput::Bytes(out.len() as u64));
 
-    group.bench_function("rgba_1919x1079_to_1920x1080", |b| {
-        b.iter(|| {
-            record::rgba_region_to_bgra_bottom_up_into(
-                black_box(&src),
-                black_box(src_w),
-                black_box(src_h),
-                black_box(&mut out),
-                black_box(dst_w),
-                black_box(dst_h),
-            );
+        group.bench_function(format!("rgba_{dimensions}"), |b| {
+            b.iter(|| {
+                record::rgba_region_to_bgra_bottom_up_into(
+                    black_box(&src),
+                    black_box(src_w),
+                    black_box(src_h),
+                    black_box(&mut out),
+                    black_box(dst_w),
+                    black_box(dst_h),
+                );
+            });
         });
-    });
 
-    group.bench_function("bgra_1919x1079_to_1920x1080", |b| {
-        b.iter(|| {
-            record::bgra_top_down_region_to_bottom_up_into(
-                black_box(&src),
-                black_box(src_w),
-                black_box(src_h),
-                black_box(&mut out),
-                black_box(dst_w),
-                black_box(dst_h),
-            );
+        group.bench_function(format!("bgra_{dimensions}"), |b| {
+            b.iter(|| {
+                record::bgra_top_down_region_to_bottom_up_into(
+                    black_box(&src),
+                    black_box(src_w),
+                    black_box(src_h),
+                    black_box(&mut out),
+                    black_box(dst_w),
+                    black_box(dst_h),
+                );
+            });
         });
-    });
-
+    }
     group.finish();
 }
 
@@ -1801,6 +1804,30 @@ fn bench_recording_frame_preparation(c: &mut Criterion) {
                     black_box(&odd_pixels),
                     width - 1,
                     height - 1,
+                    black_box(&mut output),
+                    width,
+                    height,
+                )
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_recording_row_stride(c: &mut Criterion) {
+    let mut group = c.benchmark_group("recording_row_stride");
+    let (width, height) = (1920u32, 1080u32);
+    let mut output = vec![0; (width * height * 4) as usize];
+    // Keep the encoder frame fixed so throughput measures output bytes in all cases.
+    group.throughput(Throughput::Bytes(output.len() as u64));
+    for (case, src_width) in [("pad", width - 1), ("exact", width), ("clip", width + 1)] {
+        let rgba = patterned_bytes((src_width * height * 4) as usize);
+        group.bench_function(BenchmarkId::new(case, src_width), |b| {
+            b.iter(|| {
+                record::rgba_region_to_bgra_bottom_up_into(
+                    black_box(&rgba),
+                    src_width,
+                    height,
                     black_box(&mut output),
                     width,
                     height,
@@ -1969,30 +1996,40 @@ fn bench_overlay_4k_budget(c: &mut Criterion) {
 
 fn bench_crop_packed_region(c: &mut Criterion) {
     let mut group = c.benchmark_group("crop_packed_region");
-    let w = 1920u32;
-    let h = 1080u32;
-    let packed: Vec<u32> = (0..(w * h))
-        .map(|i| 0xFF00_0000 | (i & 0x00FF_FFFF))
-        .collect();
-    let region = selection::Region {
-        physical_x: 200,
-        physical_y: 150,
-        physical_width: 960,
-        physical_height: 540,
-    };
-
-    group.bench_function("960x540_from_1080p", |b| {
-        b.iter(|| {
-            selection::crop_packed_region(
-                black_box(w),
-                black_box(h),
-                black_box(&packed),
-                black_box(region),
-            )
-            .unwrap()
+    for (name, (w, h), (x, y), (width, height)) in [
+        ("960x540_from_1080p", (1920, 1080), (200, 150), (960, 540)),
+        ("unaligned_from_4k", (3840, 2160), (101, 51), (1919, 1079)),
+        ("full_4k", (3840, 2160), (0, 0), (3840, 2160)),
+    ] {
+        let packed: Vec<u32> = (0..(w * h)).map(|i| 0xFF00_0000 | i).collect();
+        let region = selection::Region {
+            physical_x: x,
+            physical_y: y,
+            physical_width: width,
+            physical_height: height,
+        };
+        group.throughput(Throughput::Bytes(u64::from(width) * u64::from(height) * 4));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                selection::crop_packed_region(w, h, black_box(&packed), black_box(region)).unwrap()
+            });
         });
-    });
+    }
+    group.finish();
+}
 
+fn bench_latency_summary(c: &mut Criterion) {
+    let mut group = c.benchmark_group("latency_summary");
+    for count in [20, 1_000, 10_000] {
+        // Generate repeatable, unsorted samples outside the timed loop.
+        let samples: Vec<_> = (0..count)
+            .map(|i| std::time::Duration::from_micros(1_000 + (i * 7_919) % 10_007))
+            .collect();
+        group.throughput(Throughput::Elements(count));
+        group.bench_function(BenchmarkId::from_parameter(count), |b| {
+            b.iter(|| latency::summarize(black_box(&samples)));
+        });
+    }
     group.finish();
 }
 
@@ -2063,6 +2100,51 @@ fn bench_overlay_workloads(c: &mut Criterion) {
                     black_box(&mut damage),
                 )
             });
+        });
+    }
+    group.finish();
+}
+
+fn bench_overlay_gesture(c: &mut Criterion) {
+    let mut group = c.benchmark_group("overlay_gesture");
+    for (label, width, height) in [("1080p", 1920usize, 1080usize), ("4k", 3840, 2160)] {
+        let background = vec![0x0033_6699; width * height];
+        let mut buffer = background.clone();
+        let mut damage = selection::OverlayDamage {
+            surface_size: Some((width, height)),
+            ..Default::default()
+        };
+        let center = Some((width as i32 / 2, height as i32 / 2));
+        // Move the crosshair, drag past the anchor in both directions, then clear.
+        let frames = [
+            (None, Some((10, 10))),
+            (None, center),
+            (center, center),
+            (center, Some((width as i32 - 1, height as i32 - 1))),
+            (center, Some((0, 0))),
+            (None, None),
+        ];
+        group.throughput(Throughput::Elements(frames.len() as u64));
+        group.bench_function(label, |b| {
+            b.iter(|| {
+                for &(start, cursor) in black_box(&frames) {
+                    let previous = damage;
+                    selection::update_selection_overlay_frame(
+                        black_box(&mut buffer),
+                        width,
+                        height,
+                        &background,
+                        width,
+                        start,
+                        cursor,
+                        &mut damage,
+                    );
+                    black_box(selection::overlay_present_damage_rects(
+                        previous, width, height, start, cursor,
+                    ));
+                }
+            });
+            assert!(buffer == background, "gesture left stale pixels at {label}");
         });
     }
     group.finish();
@@ -2479,6 +2561,7 @@ criterion_group!(
     bench_rgba_to_bgra_bottom_up,
     bench_padded_recording_region,
     bench_recording_frame_preparation,
+    bench_recording_row_stride,
     bench_jpeg_color_preparation,
     bench_pack_u32_pair,
     bench_validate_recording_start,
@@ -2486,6 +2569,7 @@ criterion_group!(
     bench_get_recording_path,
     bench_get_recording_path_in_dir,
     bench_recording_stages,
+    bench_latency_summary,
     // settings
     bench_format_settings_json,
     bench_parse_settings_json,
@@ -2524,6 +2608,7 @@ criterion_group!(
     bench_scaled_gap,
     bench_overlay_frame_update,
     bench_overlay_workloads,
+    bench_overlay_gesture,
     bench_overlay_redraw_scheduling,
     bench_overlay_4k_budget,
     bench_render_selection_overlay_frame,

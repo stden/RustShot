@@ -22,10 +22,7 @@ jobs:
         with:
           install: false
       - name: Check Lean models and proofs
-        run: |
-          for source in formal/*.lean; do
-            mise x lean@4.30.0 -- lean -DwarningAsError=true "$source"
-          done
+        run: python3 ci/check_lean.py
 
   rag-knowledge:
     name: RAG knowledge base
