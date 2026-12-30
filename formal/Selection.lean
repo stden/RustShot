@@ -212,6 +212,16 @@ def layout (monitors : Array Monitor) : Option (List Rect) := do
   slots.toList.mapM fun s => do
     return ⟨← s.x, ← s.y, s.monitor.x.pixels, s.monitor.y.pixels⟩
 
+/-- On X11 the shared scale recovers native origins in O(n), even with gaps.
+Other backends without native coordinates need adjacency reconstruction. -/
+def overlayOrigins (monitors : Array Monitor) (x11Scale : Option (Nat × Nat)) :
+    Option (List Point) := do
+  guard (!monitors.isEmpty)
+  match x11Scale with
+  | some (num, den) =>
+    return monitors.toList.map fun m => (scaled m.x.start num den, scaled m.y.start num den)
+  | none => return (← layout monitors).map fun r => (r.x, r.y)
+
 /-- Translate all origins into a common zero-based image in O(n) time.
 The outer rectangle retains the original origin and checked dimensions. -/
 def normalize (screens : List Rect) : Option (Rect × List Rect) := do
@@ -253,6 +263,10 @@ private def leftScreen : Monitor := ⟨⟨-100, 100, 200⟩, ⟨0, 100, 200⟩, 
   some [⟨0, 0, 100, 100⟩, ⟨300, 300, 200, 200⟩]
 #guard layout #[mainScreen, ⟨⟨10, 50, 50⟩, ⟨10, 50, 50⟩, false⟩] == none
 #guard normalize [⟨0, 0, 2^31, 1⟩] == none
+private def gapped : Array Monitor :=
+  #[⟨⟨0, 1920, 1920⟩, ⟨0, 1080, 1080⟩, true⟩, ⟨⟨1921, 1280, 1280⟩, ⟨43, 1024, 1024⟩, false⟩]
+#guard overlayOrigins gapped none == none
+#guard overlayOrigins gapped (some (1, 1)) == some [(0, 0), (1921, 43)]
 
 /-! ## Pointer state
 Each input event accesses at most two monitors and issues at most two redraws.
@@ -300,8 +314,9 @@ private def moved := ((pressed.move monitors 0 (1, 1)).1.move monitors 1 (3, 9))
 #guard (({active := 0} : Pointer).move monitors 1 (3, 9)).2 == [0, 1]
 
 /-! ## Overlay pixels
-A function models a valid, unpadded pixel buffer. The first frame costs
-O(w h) including packing. Media.lean models the storage and crop operations.
+A function models pixels inside the capture. A wider or taller surface has
+black padding. The first frame costs O(w h) including packing. Media.lean
+models the storage and crop operations.
 -/
 
 abbrev Image := Point → Nat
@@ -343,10 +358,10 @@ def Frame.bands (f : Frame) : List Rect :=
 
 /-- Incremental presentation covers both erasure and drawing. The Windows
 backend uses one full blit to avoid exposing partially erased crosshairs. -/
-def damage (windows : Bool) (old next : Frame) : List Rect :=
+def damage (windows : Bool) (old next : Frame) (age : Nat := 1) : List Rect :=
   let (w,h) := next.size
   if w == 0 || h == 0 then []
-  else if windows || old.size != next.size then [⟨0, 0, w, h⟩]
+  else if windows || age != 1 || old.size != next.size then [⟨0, 0, w, h⟩]
   else if old == next then []
   else old.bands ++ next.bands
 
@@ -376,6 +391,43 @@ theorem update_matches_render (bg : Image) (old next : Frame) :
     rfl
   funext p
   cases h : old.draws p <;> simp [render, h]
+
+/-- Only age one guarantees the last frame. Any other age costs O(w h). -/
+def redraw (age : Nat) (bg previous : Image) (old next : Frame) : Image :=
+  if age = 1 then update bg previous old next else render bg next
+
+theorem redraw_matches_render (age : Nat) (bg previous : Image) (old next : Frame)
+    (valid : age = 1 → previous = render bg old) :
+    redraw age bg previous old next = render bg next := by
+  unfold redraw
+  split
+  · rename_i h
+    rw [valid h, update_matches_render]
+  · rfl
+
+/-- Reject padding before indexing, both for source pixels and overlay strokes. -/
+def packedFrame (src : Array Nat) (width age : Nat) (previous : Image) (old next : Frame) : Image :=
+  let background := fun p : Point => src[p.2.toNat * width + p.1.toNat]?.getD 0
+  fun p =>
+    if 0 ≤ p.1 && p.1 < width && 0 ≤ p.2 && p.2.toNat * width + p.1.toNat < src.size then
+      redraw age background previous old next p
+    else 0
+
+private def pixels := #[11, 12, 21, 22]
+private def wide : Frame := ⟨(3, 3), none, none⟩
+private def plain := packedFrame pixels 2 0 (fun _ => 99) wide wide
+#guard pixels[2]? == some 21
+#guard plain (2, 0) == 0
+#guard plain (0, 1) == 21
+#guard packedFrame pixels 2 1 plain wide {wide with cursor := some (1, 0)} (2, 0) == 0
+
+private def cursorAt (i : Int) : Frame := ⟨(8, 8), none, some (i, i)⟩
+private def bg : Image := fun _ => 42
+private def stale := render bg (cursorAt 1)
+#guard update bg stale (cursorAt 2) (cursorAt 3) (1, 1) == 0xFF0000
+#guard redraw 2 bg stale (cursorAt 2) (cursorAt 3) (1, 1) == 42
+#guard redraw 0 bg (fun _ => 0) (cursorAt 2) (cursorAt 3) (7, 7) == 42
+#guard damage false (cursorAt 2) (cursorAt 2) 2 == [⟨0, 0, 8, 8⟩]
 
 /-! ## Redraw scheduling
 The scheduler coalesces updates in first-seen order. With hash membership,

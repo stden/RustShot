@@ -148,6 +148,12 @@ impl HotkeyController {
         self.active
     }
 
+    /// Call after writing the active bindings back to disk. A matching rejected
+    /// edit is now a new request, even if it arrives before the next poll.
+    pub fn acknowledge_restored_bindings(&mut self) {
+        self.observed.clone_from(&self.bindings);
+    }
+
     pub fn update(
         &mut self,
         desired: HotkeyBindings,
@@ -330,9 +336,16 @@ mod tests {
             .insert(desired.parse().unwrap().0[0].id());
         assert!(controller.update(desired.clone(), &registry).is_err());
         let attempted = registry.registrations.borrow().len();
-        assert!(!controller.update(desired, &registry).unwrap());
+        assert!(!controller.update(desired.clone(), &registry).unwrap());
         assert_eq!(registry.registrations.borrow().len(), attempted);
         assert_eq!(controller.bindings(), &HotkeyBindings::default());
+
+        // After the tray restores the file, the user can retry the same shortcut.
+        controller.acknowledge_restored_bindings();
+        registry.blocked.borrow_mut().clear();
+        assert!(controller.update(desired.clone(), &registry).unwrap());
+        assert_eq!(controller.bindings(), &desired);
+        assert_eq!(controller.keys(), desired.parse().unwrap());
     }
 
     #[test]

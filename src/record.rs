@@ -258,7 +258,7 @@ pub fn round_to_even(value: u32) -> u32 {
     (value + 1) & !1
 }
 
-#[cfg(test)]
+#[cfg(any(test, windows))]
 fn validate_capture_region(
     region: Region,
     frame_width: u32,
@@ -931,6 +931,23 @@ unsafe fn create_configured_sink_writer(
     create_sink_writer_with_attrs(pcwstr, None, width, height, fps)
 }
 
+/// The selected region is already in monitor-local physical pixels. The
+/// ordinary capture_area API would multiply it by the display scale again.
+#[cfg(windows)]
+fn capture_recording_area(
+    screen: &screenshots::Screen,
+    region: Region,
+) -> Result<screenshots::image::RgbaImage, String> {
+    screen
+        .capture_area_ignore_area_check(
+            region.physical_x,
+            region.physical_y,
+            region.physical_width,
+            region.physical_height,
+        )
+        .map_err(|e| format!("Failed to capture area: {e}"))
+}
+
 /// Perform the actual Media Foundation recording loop.
 ///
 /// # Safety
@@ -956,19 +973,18 @@ unsafe fn wmf_record(
 
     // Release all Media Foundation COM objects before shutting down MF/COM.
     let result = (|| -> Result<PathBuf, String> {
-        if region.physical_x < 0 || region.physical_y < 0 {
-            return Err("Recording region must stay within the selected monitor".to_string());
-        }
-        if region.physical_width == 0 || region.physical_height == 0 {
-            return Err("Recording region must have non-zero size".to_string());
-        }
-
         // Find the screen by its origin before creating the output MP4 file
         let screens = Screen::all().map_err(|e| format!("Failed to get screens: {e}"))?;
         let screen = screens
             .into_iter()
             .find(|s| s.display_info.x == screen_x && s.display_info.y == screen_y)
             .ok_or_else(|| format!("Screen at ({screen_x},{screen_y}) not found"))?;
+        // display-info reports the Windows display mode dimensions in pixels.
+        validate_capture_region(
+            region,
+            screen.display_info.width,
+            screen.display_info.height,
+        )?;
 
         // Ensure even dimensions and >= MIN_H264_DIMENSION (H.264 MFT requirement)
         let width = encoded_dimension(region.physical_width);
@@ -1002,14 +1018,7 @@ unsafe fn wmf_record(
                     if let Some(ref capturer) = gdi_capturer {
                         capturer.capture_into(dst_bgra, width, height, &mut scratch_bgra)
                     } else {
-                        let captured = screen
-                            .capture_area(
-                                region.physical_x,
-                                region.physical_y,
-                                region.physical_width,
-                                region.physical_height,
-                            )
-                            .map_err(|e| format!("Failed to capture area: {e}"))?;
+                        let captured = capture_recording_area(&screen, region)?;
                         rgba_region_to_bgra_bottom_up_into(
                             captured.as_raw(),
                             captured.width(),
@@ -1403,6 +1412,22 @@ mod tests {
             validate_recording_start(30),
             Err("Recording is only supported on Windows".to_string())
         );
+    }
+
+    #[test]
+    fn recording_bounds_on_a_scaled_desktop_are_physical_pixels() {
+        let selected = test_region(2500, 10, 100, 100);
+        assert!(validate_capture_region(selected, 3840, 2160).is_ok());
+        assert!(validate_capture_region(selected, 1920, 1080).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_fallback_does_not_apply_the_display_scale_twice() {
+        let mut screen = screenshots::Screen::all().unwrap().remove(0);
+        screen.display_info.scale_factor = 2.0;
+        let pixels = capture_recording_area(&screen, test_region(2, 4, 16, 8)).unwrap();
+        assert_eq!(pixels.dimensions(), (16, 8));
     }
 
     #[test]

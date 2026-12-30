@@ -174,15 +174,28 @@ theorem changeRequiresSuccess (active : Keys) (u : Update) (h : commit active u 
     ∃ keys, u = .applied keys := by
   cases u <;> simp_all [commit]
 
-/-- At each 500 ms poll even a rejected raw binding becomes the last observed one. -/
+/-- Each 500 ms poll remembers the last file contents. On rejection, `restored`
+is the prior binding text if the tray wrote it back successfully. A failed
+write leaves the rejected text observed to avoid repeated error messages. -/
 def refresh (active : Keys) (observed desired : String) (parsed : Option Keys)
-    (ok : Change → Bool) : Keys × String × Update :=
+    (ok : Change → Bool) (restored : Option String := none) : Keys × String × Update :=
   let u := if observed == desired then Update.unchanged else rebind (some active) parsed ok
-  (commit active u, desired, u)
+  let latest := match u with
+    | .invalid | .rejected .. => restored.getD desired
+    | _ => desired
+  (commit active u, latest, u)
 
 example : rebind (some ⟨1,2,3⟩) (some ⟨4,5,3⟩)
     (fun op => decide (op ≠ .release 2 ∧ op ≠ .add 1)) =
     .rejected (.release 2) [.add 1, .release 5, .release 4] [.add 1] := by decide
+
+-- The conflict clears and the same shortcut is saved before the next poll.
+example :
+    let desired : Keys := ⟨4,2,3⟩
+    let blocked := refresh ⟨1,2,3⟩ "PrintScreen" "Ctrl+Shift+S" (some desired)
+      (fun op => decide (op ≠ .add 4)) (some "PrintScreen")
+    let retry := refresh blocked.1 blocked.2.1 "Ctrl+Shift+S" (some desired) (fun _ => true)
+    blocked.2.2 = .rejected (.add 4) [] [] ∧ retry.2.2 = .applied desired := by decide
 
 inductive Command where
   | capture | window | folder | toggle | settings | exit
