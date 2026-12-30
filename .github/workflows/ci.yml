@@ -201,6 +201,8 @@ jobs:
         with:
           toolchain: 1.100.1
       - run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo test
+        env:
+          RUSTSHOT_TEST_ISOLATED_CLIPBOARD: "1"
 
       - name: Install tarpaulin
         uses: taiki-e/install-action@v2
@@ -208,4 +210,16 @@ jobs:
           tool: cargo-tarpaulin
 
       - name: Generate coverage
-        run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo tarpaulin --engine llvm --out xml --skip-clean --fail-under 40
+        # Keep the existing source scope and use the measured main-branch baseline.
+        # Raise this floor toward 100 as missing behavior is tested.
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo tarpaulin --engine llvm --out xml --skip-clean --fail-under 74
+        env:
+          RUSTSHOT_TEST_ISOLATED_CLIPBOARD: "1"
+
+      - name: Upload line coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-line-coverage
+          path: cobertura.xml
+          if-no-files-found: warn

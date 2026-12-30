@@ -161,6 +161,21 @@ mod tests {
         assert!(read_image(TestReader::Slice(&valid)).is_err());
     }
 
+    // Only the isolated virtual display in CI opts into changing a real clipboard.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn isolated_x11_clipboard_roundtrip() {
+        if std::env::var_os("RUSTSHOT_TEST_ISOLATED_CLIPBOARD").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            assert!(
+                std::env::var_os("DISPLAY").is_some(),
+                "X11 display required"
+            );
+            tray_retains_clipboard_between_captures();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires an X11 display; run under xvfb-run"]
