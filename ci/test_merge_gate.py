@@ -10,6 +10,31 @@ GITHUB = Path(__file__).resolve().parents[1] / ".github"
 
 
 class MergeGateTests(unittest.TestCase):
+    def test_pr_mutations_use_the_base_diff_and_full_runs_are_separate(self) -> None:
+        ci = yaml.safe_load((GITHUB / "workflows/ci.yml").read_text(encoding="utf-8"))
+        check = ci["jobs"]["mutants"]
+        self.assertIn("mutants", ci["jobs"]["all-checks-passed"]["needs"])
+        self.assertEqual(check["uses"], "./.github/workflows/mutations.yml")
+        self.assertEqual(check["if"], "github.event_name == 'pull_request'")
+        workflow = yaml.safe_load((GITHUB / "workflows/mutations.yml").read_text(encoding="utf-8"))
+        triggers = workflow["on"]
+        self.assertIn("workflow_call", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(triggers["push"]["branches"], ["main"])
+        job = workflow["jobs"]["mutations"]
+        self.assertFalse(job.get("continue-on-error"))
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertEqual(job["strategy"]["matrix"]["shard"], list(range(8)))
+        steps = job["steps"]
+        self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
+        run = next(s for s in steps if "cargo mutants " in s.get("run", ""))
+        self.assertEqual(run["env"]["BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
+        self.assertIn('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]', run["run"])
+        self.assertIn('git diff --no-color "$BASE_SHA" HEAD', run["run"])
+        self.assertIn('--in-diff "$RUNNER_TEMP/changes.diff"', run["run"])
+        self.assertIn('--shard "$SHARD/8"', run["run"])
+        self.assertFalse(run.get("continue-on-error"))
+
     def test_gate_requires_every_job(self) -> None:
         workflow = yaml.safe_load((GITHUB / "workflows/ci.yml").read_text(encoding="utf-8"))
         jobs = workflow["jobs"]
