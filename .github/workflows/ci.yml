@@ -176,6 +176,23 @@ jobs:
         run: choco install ffmpeg --yes --no-progress
       - run: ffprobe -version
       - run: cargo test
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Install LLVM coverage tools
+        run: rustup component add llvm-tools-preview --toolchain 1.100.1
+      - name: Measure native Windows line coverage
+        run: cargo llvm-cov --cobertura --output-path windows-coverage.xml
+      - name: Print Windows coverage summary
+        run: cargo llvm-cov report
+      - name: Upload Windows coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-line-coverage
+          path: windows-coverage.xml
+          if-no-files-found: warn
 
   test-linux:
     name: Test (Linux)
@@ -218,7 +235,7 @@ jobs:
 
       - name: Generate coverage
         # Preserve the measured baseline and raise the floor as coverage improves.
-        run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo tarpaulin --engine llvm --out xml --skip-clean --fail-under 89
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo tarpaulin --engine llvm --out xml --skip-clean --fail-under 90
 
       - name: Upload line coverage report
         if: always()

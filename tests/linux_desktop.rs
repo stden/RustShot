@@ -102,3 +102,15 @@ fn screenshot_16_bit_x11_capture_produces_opaque_rgba() {
     assert_eq!(captured.dimensions(), (11, 7));
     assert!(captured.pixels().all(|pixel| pixel.0[3] == 255));
 }
+
+#[test]
+fn screenshot_8_bit_x11_capture_produces_opaque_rgba() {
+    if !support::run_on_private_display_with_depth(8) {
+        return;
+    }
+
+    let screen = screenshots::Screen::from_point(1, 1).unwrap();
+    let captured = screen.capture_area(2, 3, 5, 7).unwrap();
+    assert_eq!(captured.dimensions(), (5, 7));
+    assert!(captured.pixels().all(|pixel| pixel.0[3] == 255));
+}
