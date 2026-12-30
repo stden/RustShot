@@ -173,7 +173,7 @@ pub fn request_screenshot() -> Result<PathBuf, String> {
     let slot: AnswerSlot = Arc::new(Mutex::new(None));
     listen_for_response(&connection, &handle, Arc::clone(&slot))?;
     call_screenshot(&connection, &handle)?;
-    let (code, uri) = wait_for_response(&connection, &slot)?;
+    let (code, uri) = wait_for_response(&connection, &slot, RESPONSE_TIMEOUT)?;
     parse_screenshot_response(code, uri.as_deref())
 }
 
@@ -228,8 +228,12 @@ fn call_screenshot(connection: &Connection, expected_handle: &str) -> Result<(),
     validate_request_handle(expected_handle, &handle)
 }
 
-fn wait_for_response(connection: &Connection, slot: &AnswerSlot) -> Result<Answer, String> {
-    let deadline = Instant::now() + RESPONSE_TIMEOUT;
+fn wait_for_response(
+    connection: &Connection,
+    slot: &AnswerSlot,
+    timeout: Duration,
+) -> Result<Answer, String> {
+    let deadline = Instant::now() + timeout;
     loop {
         let answer = slot
             .lock()
@@ -253,6 +257,146 @@ fn wait_for_response(connection: &Connection, slot: &AnswerSlot) -> Result<Answe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbus::channel::Sender;
+
+    fn own_portal_name() -> Connection {
+        use dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply;
+
+        let portal = Connection::new_session().unwrap();
+        let owner = portal
+            .request_name(PORTAL_SERVICE, false, false, true)
+            .unwrap();
+        assert_eq!(owner, RequestNameReply::PrimaryOwner);
+        portal
+    }
+
+    #[test]
+    fn screenshot_receives_response_sent_before_the_method_reply() {
+        if !crate::desktop_test::run_in_session("wayland") {
+            return;
+        }
+        assert_eq!(current_backend(), CaptureBackend::WaylandPortal);
+        let portal = own_portal_name();
+        let request = std::thread::spawn(request_screenshot);
+        let method = MatchRule::new_method_call()
+            .with_path(PORTAL_PATH)
+            .with_interface(SCREENSHOT_INTERFACE)
+            .with_member("Screenshot");
+        let call = loop {
+            let msg = portal
+                .channel()
+                .blocking_pop_message(CALL_TIMEOUT)
+                .unwrap()
+                .expect("timed out waiting for Screenshot");
+            if method.matches(&msg) {
+                break msg;
+            }
+        };
+        let (parent, options): (String, PropMap) = call.read2().unwrap();
+        assert!(parent.is_empty());
+        assert_eq!(dbus::arg::prop_cast(&options, "interactive"), Some(&false));
+        let token = options["handle_token"].as_str().unwrap();
+        let handle = request_handle_path(&call.sender().unwrap(), token);
+        let mut results = PropMap::new();
+        results.insert(
+            "uri".into(),
+            Variant(Box::new("file:///tmp/test%20shot.png".to_string())),
+        );
+        let signal = dbus::Message::new_signal(&handle, REQUEST_INTERFACE, "Response")
+            .unwrap()
+            .append2(RESPONSE_SUCCESS, results);
+        portal.send(signal).unwrap();
+        let reply = call
+            .method_return()
+            .append1(dbus::Path::new(handle).unwrap());
+        portal.send(reply).unwrap();
+        portal.channel().flush();
+
+        assert_eq!(
+            request.join().unwrap().unwrap(),
+            PathBuf::from("/tmp/test shot.png")
+        );
+    }
+
+    #[test]
+    fn disconnected_bus_reports_listener_call_and_polling_failures() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        if !crate::desktop_test::run_in_session("wayland") {
+            return;
+        }
+        // Disconnect only our private bus. Keep its socket in a temporary directory.
+        let dir = tempfile::tempdir().unwrap();
+        let mut bus = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .arg(format!("--address=unix:dir={}", dir.path().display()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = bus.stdout.take().unwrap();
+        let mut address = String::new();
+        let client = BufReader::new(stdout)
+            .read_line(&mut address)
+            .map(|_| Connection::new_address(address.trim()));
+        let _ = bus.kill();
+        bus.wait().unwrap();
+        let connection = client.unwrap().unwrap();
+
+        let slot = Arc::new(Mutex::new(None));
+        let error = wait_for_response(&connection, &slot, CALL_TIMEOUT).unwrap_err();
+        assert!(error.contains("Lost the connection"), "{error}");
+        let error = listen_for_response(&connection, "/test", slot).unwrap_err();
+        assert!(error.contains("Cannot listen"), "{error}");
+        let error = call_screenshot(&connection, "/test").unwrap_err();
+        assert!(
+            error.contains("Screenshot request to the desktop portal failed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn expired_request_reports_timeout_without_polling() {
+        if !crate::desktop_test::run_in_session("wayland") {
+            return;
+        }
+        let connection = Connection::new_session().unwrap();
+        let slot = Arc::new(Mutex::new(None));
+        let error = wait_for_response(&connection, &slot, Duration::ZERO).unwrap_err();
+        assert!(error.contains("Timed out"), "{error}");
+    }
+
+    #[test]
+    fn poisoned_request_does_not_block_the_next_portal_response() {
+        if !crate::desktop_test::run_in_session("wayland") {
+            return;
+        }
+        let portal = own_portal_name();
+        let connection = Connection::new_session().unwrap();
+        let slot = Arc::new(Mutex::new(None));
+        listen_for_response(&connection, "/first", Arc::clone(&slot)).unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = slot.lock().unwrap();
+            panic!("simulate a failed callback");
+        });
+        // The second reply proves the connection processed the first signal.
+        let next = Arc::new(Mutex::new(None));
+        listen_for_response(&connection, "/second", Arc::clone(&next)).unwrap();
+        for path in ["/first", "/second"] {
+            let signal = dbus::Message::new_signal(path, REQUEST_INTERFACE, "Response")
+                .unwrap()
+                .append2(RESPONSE_CANCELLED, PropMap::new());
+            portal.send(signal).unwrap();
+        }
+        portal.channel().flush();
+        assert_eq!(
+            wait_for_response(&connection, &next, CALL_TIMEOUT),
+            Ok((RESPONSE_CANCELLED, None))
+        );
+        assert!(slot.lock().unwrap_err().into_inner().is_none());
+        let error = wait_for_response(&connection, &slot, Duration::ZERO).unwrap_err();
+        assert!(error.contains("poisoned"), "{error}");
+    }
 
     #[test]
     fn x11_only_operations_fail_before_enumeration_on_wayland() {

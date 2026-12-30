@@ -116,18 +116,19 @@ mod tests {
 
     #[test]
     fn image_transfer_propagates_write_errors() {
-        struct FailedWriter;
-        impl Write for FailedWriter {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("pipe closed"))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        let mut output = [0; 12];
+        let error = write_image(&mut output[..], &RgbaImage::new(0, 0)).unwrap_err();
+        assert!(error.contains("dimensions"), "{error}");
 
-        assert!(write_image(FailedWriter, &RgbaImage::new(0, 0)).is_err());
-        assert!(write_image(FailedWriter, &RgbaImage::new(1, 1)).is_err());
+        // Run out of space while writing the width, height, or pixel data.
+        let image = RgbaImage::new(1, 1);
+        for capacity in [0, 4, 8, 11] {
+            let error = write_image(&mut output[..capacity], &image).unwrap_err();
+            assert!(
+                error.starts_with("Failed to send selected image:"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -161,34 +162,36 @@ mod tests {
         assert!(read_image(TestReader::Slice(&valid)).is_err());
     }
 
-    // Only the isolated virtual display in CI opts into changing a real clipboard.
     #[cfg(target_os = "linux")]
     #[test]
-    fn isolated_x11_clipboard_roundtrip() {
-        if std::env::var_os("RUSTSHOT_TEST_ISOLATED_CLIPBOARD").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
-            assert!(
-                std::env::var_os("DISPLAY").is_some(),
-                "X11 display required"
-            );
-            tray_retains_clipboard_between_captures();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires an X11 display; run under xvfb-run"]
     fn tray_retains_clipboard_between_captures() {
-        let mut owner = None;
+        if !crate::desktop_test::run_on_private_display() {
+            return;
+        }
+
+        let mut app = crate::RustShotApp::new().unwrap();
         let first = RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]));
-        crate::clipboard::copy_image(&mut owner, &first).unwrap();
-        assert!(owner.is_some());
+        app.selection_image_sender.send(Ok(Some(first))).unwrap();
+        app.receive_selection_result();
+        assert!(app.clipboard.is_some());
         let mut reader = arboard::Clipboard::new().unwrap();
         assert_eq!(reader.get_image().unwrap().bytes.as_ref(), &[1, 2, 3, 255]);
 
+        // A cancelled or failed selection must not replace the previous image.
+        app.selection_image_sender.send(Ok(None)).unwrap();
+        app.selection_image_sender
+            .send(Err("closed pipe".into()))
+            .unwrap();
+        app.selection_image_sender
+            .send(Ok(Some(RgbaImage::new(0, 0))))
+            .unwrap();
+        app.receive_selection_result();
+        app.handle_window_capture();
+        assert_eq!(reader.get_image().unwrap().bytes.as_ref(), &[1, 2, 3, 255]);
+
         let second = RgbaImage::from_pixel(1, 1, Rgba([4, 5, 6, 255]));
-        crate::clipboard::copy_image(&mut owner, &second).unwrap();
+        app.selection_image_sender.send(Ok(Some(second))).unwrap();
+        app.receive_selection_result();
         assert_eq!(reader.get_image().unwrap().bytes.as_ref(), &[4, 5, 6, 255]);
     }
 }

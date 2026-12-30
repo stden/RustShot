@@ -140,6 +140,8 @@ jobs:
             libcairo2-dev \
             libpango1.0-dev \
             libayatana-appindicator3-dev \
+            dbus \
+            xauth \
             xvfb
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -195,14 +197,14 @@ jobs:
             libcairo2-dev \
             libpango1.0-dev \
             libayatana-appindicator3-dev \
+            dbus \
+            xauth \
             xvfb
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
       - run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo test
-        env:
-          RUSTSHOT_TEST_ISOLATED_CLIPBOARD: "1"
 
       - name: Install tarpaulin
         uses: taiki-e/install-action@v2
@@ -210,11 +212,9 @@ jobs:
           tool: cargo-tarpaulin
 
       - name: Generate coverage
-        # Keep the existing source scope and use the measured main-branch baseline.
+        # Keep the existing source scope; the initial measured baseline is 74.56%.
         # Raise this floor toward 100 as missing behavior is tested.
         run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo tarpaulin --engine llvm --out xml --skip-clean --fail-under 74
-        env:
-          RUSTSHOT_TEST_ISOLATED_CLIPBOARD: "1"
 
       - name: Upload line coverage report
         if: always()

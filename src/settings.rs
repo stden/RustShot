@@ -805,6 +805,22 @@ mod tests {
     }
 
     #[test]
+    fn extra_fields_cannot_override_a_recognized_setting() {
+        let mut settings = custom_settings();
+        settings
+            .extra_fields
+            .insert("recording_fps".into(), "5".into());
+        settings
+            .extra_fields
+            .insert("future".into(), "false".into());
+
+        let json = format_settings_json(&settings);
+        assert_eq!(json.matches("\"recording_fps\"").count(), 1);
+        settings.extra_fields.remove("recording_fps");
+        assert_eq!(parse_settings_json(&json), settings);
+    }
+
+    #[test]
     fn settings_preserve_unknown_nested_values_on_round_trip() {
         let json = r#"{"future":{"text":"escaped \\\" value","array":[1,{"x":true}]},"flag":null,"recording_fps":60}"#;
         let formatted = format_settings_json(&parse_settings_json(json));

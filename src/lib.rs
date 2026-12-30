@@ -45,6 +45,10 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/mod.rs"]
+mod desktop_test;
+
 #[cfg(windows)]
 mod gdi;
 
