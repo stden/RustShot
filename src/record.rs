@@ -63,25 +63,39 @@ impl RecordingSession {
         fps: u32,
         recordings_dir: PathBuf,
     ) -> Result<Self, String> {
-        validate_recording_start(fps)?;
-        Ok(Self::spawn(&recordings_dir, move |path, stop| {
-            record_loop(path, screen_x, screen_y, region, fps, stop)
-        }))
+        Self::start_with(
+            (screen_x, screen_y),
+            region,
+            fps,
+            &recordings_dir,
+            validate_recording_start,
+            record_loop,
+        )
     }
 
-    fn spawn(
+    /// Validate before launching a worker so an unsupported backend never
+    /// advertises a recording path or starts a thread.
+    fn start_with(
+        (screen_x, screen_y): (i32, i32),
+        region: Region,
+        fps: u32,
         recordings_dir: &Path,
-        record: impl FnOnce(PathBuf, mpsc::Receiver<()>) -> Result<PathBuf, String> + Send + 'static,
-    ) -> Self {
+        validate: impl FnOnce(u32) -> Result<(), String>,
+        record: impl FnOnce(PathBuf, i32, i32, Region, u32, mpsc::Receiver<()>) -> Result<PathBuf, String>
+            + Send
+            + 'static,
+    ) -> Result<Self, String> {
+        validate(fps)?;
         let output_path = get_recording_path_in_dir(recordings_dir);
         let path_clone = output_path.clone();
         let (stop_tx, stop_rx) = mpsc::sync_channel(1);
-        let join = thread::spawn(move || record(path_clone, stop_rx));
-        Self {
+        let join =
+            thread::spawn(move || record(path_clone, screen_x, screen_y, region, fps, stop_rx));
+        Ok(Self {
             stop_tx,
             join: Some(join),
             output_path,
-        }
+        })
     }
 
     /// Signal the recording thread to stop and wait for the MP4 to be finalized.
@@ -1235,7 +1249,10 @@ mod tests {
         let dir = get_recording_dir();
         let rustshot = dir.parent().expect("recordings must have parent");
         let grandparent = rustshot.parent().expect("RustShot must have parent");
-        assert_eq!(grandparent, crate::settings::dir_or_current(dirs::picture_dir()));
+        assert_eq!(
+            grandparent,
+            crate::settings::dir_or_current(dirs::picture_dir())
+        );
     }
 
     #[test]
@@ -2101,7 +2118,10 @@ mod tests {
     #[test]
     fn recording_session_start_nonzero_fps_fails_on_non_windows() {
         let result = RecordingSession::start(0, 0, test_region(0, 0, 100, 100), 30);
-        assert_eq!(result.err().as_deref(), Some("Recording is only supported on Windows"));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Recording is only supported on Windows")
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -2195,10 +2215,24 @@ mod tests {
     #[test]
     fn recording_worker_receives_the_output_path_and_stops_on_request() {
         let directory = PathBuf::from("custom recordings");
-        let session = RecordingSession::spawn(&directory, |path, stop| {
-            stop.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            Ok(path)
-        });
+        let selection = test_region(30, 40, 100, 50);
+        let session = RecordingSession::start_with(
+            (-1280, 10),
+            selection,
+            25,
+            &directory,
+            |fps| {
+                assert_eq!(fps, 25);
+                Ok(())
+            },
+            move |path, x, y, region, fps, stop| {
+                assert_eq!((x, y, region, fps), (-1280, 10, selection, 25));
+                stop.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                Ok(path)
+            },
+        )
+        .unwrap();
         let path = session.output_path().clone();
         assert_eq!(path.parent(), Some(directory.as_path()));
         assert_eq!(path.extension().unwrap(), "mp4");
@@ -2208,9 +2242,15 @@ mod tests {
 
     #[test]
     fn recording_worker_can_finish_before_stop_is_requested() {
-        let session = RecordingSession::spawn(Path::new("recordings"), |_, _| {
-            Err("encoder unavailable".into())
-        });
+        let session = RecordingSession::start_with(
+            (0, 0),
+            test_region(0, 0, 100, 100),
+            30,
+            Path::new("recordings"),
+            |_| Ok(()),
+            |_, _, _, _, _, _| Err("encoder unavailable".into()),
+        )
+        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !session.is_finished() {
             assert!(std::time::Instant::now() < deadline);
@@ -3690,12 +3730,21 @@ mod tests {
     }
 
     #[test]
+    fn region_conversion_uses_only_complete_rows_within_the_declared_height() {
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 255];
+        let mut output = [0; 8];
+        // A reused buffer may still hold a row from the previous frame.
+        rgba_region_to_bgra_bottom_up_into(&rgba, 1, 1, &mut output, 1, 2);
+        assert_eq!(output, [0, 0, 0, 255, 3, 2, 1, 255]);
+        // A partial row must not be reinterpreted as a narrower image.
+        rgba_region_to_bgra_bottom_up_into(&rgba[..4], 2, 1, &mut output, 2, 1);
+        assert_eq!(output, [0, 0, 0, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
     fn cropping_a_wide_frame_uses_the_source_stride_for_each_row() {
         // The middle two pixels sit on opposite sides of a row boundary.
-        let rgba = [
-            1, 2, 3, 4, 5, 6, 7, 8,
-            9, 10, 11, 12, 13, 14, 15, 16,
-        ];
+        let rgba = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let mut output = [0; 8];
         rgba_region_to_bgra_bottom_up_into(&rgba, 2, 2, &mut output, 1, 2);
         assert_eq!(output, [11, 10, 9, 12, 3, 2, 1, 4]);

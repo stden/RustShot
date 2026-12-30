@@ -807,8 +807,12 @@ mod tests {
     #[test]
     fn extra_fields_cannot_override_a_recognized_setting() {
         let mut settings = custom_settings();
-        settings.extra_fields.insert("recording_fps".into(), "5".into());
-        settings.extra_fields.insert("future".into(), "false".into());
+        settings
+            .extra_fields
+            .insert("recording_fps".into(), "5".into());
+        settings
+            .extra_fields
+            .insert("future".into(), "false".into());
 
         let json = format_settings_json(&settings);
         assert_eq!(json.matches("\"recording_fps\"").count(), 1);

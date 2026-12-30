@@ -1591,6 +1591,18 @@ enum CursorRedraw {
     Request(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayPlatform {
+    Windows,
+    Other,
+}
+
+const OVERLAY_PLATFORM: OverlayPlatform = if cfg!(windows) {
+    OverlayPlatform::Windows
+} else {
+    OverlayPlatform::Other
+};
+
 fn overlay_frame_interval(refresh_rate_millihertz: Option<u32>) -> Duration {
     let rate = refresh_rate_millihertz
         .filter(|&rate| rate > 0)
@@ -1602,7 +1614,9 @@ fn overlay_frame_interval(refresh_rate_millihertz: Option<u32>) -> Duration {
 struct OverlayRedrawScheduler {
     interval: Duration,
     next_frame_at: Option<Instant>,
+    // Keep presentation order while testing membership in expected constant time.
     dirty_monitors: Vec<usize>,
+    pending: std::collections::HashSet<usize>,
 }
 
 impl OverlayRedrawScheduler {
@@ -1611,11 +1625,12 @@ impl OverlayRedrawScheduler {
             interval,
             next_frame_at: None,
             dirty_monitors: Vec::new(),
+            pending: std::collections::HashSet::new(),
         }
     }
 
     fn mark_dirty(&mut self, monitor: usize) {
-        if !self.dirty_monitors.contains(&monitor) {
+        if self.pending.insert(monitor) {
             self.dirty_monitors.push(monitor);
         }
     }
@@ -1627,6 +1642,10 @@ impl OverlayRedrawScheduler {
             return Vec::new();
         }
         self.next_frame_at = Some(now + self.interval);
+        // A sparse frame should not have to clear a table sized for a past burst.
+        for monitor in &self.dirty_monitors {
+            self.pending.remove(monitor);
+        }
         std::mem::take(&mut self.dirty_monitors)
     }
 
@@ -1668,6 +1687,7 @@ fn next_monitor_surface_size(
 }
 
 fn monitor_present_damage_rects(
+    platform: OverlayPlatform,
     previous_damage: OverlayDamage,
     buf_w: usize,
     buf_h: usize,
@@ -1676,7 +1696,7 @@ fn monitor_present_damage_rects(
 ) -> Vec<softbuffer::Rect> {
     // Win32 presents each damage rectangle with a separate BitBlt. A single
     // full-frame blit keeps crosshair erasure and drawing in the same update.
-    let previous_damage = if cfg!(windows) {
+    let previous_damage = if platform == OverlayPlatform::Windows {
         OverlayDamage::default()
     } else {
         previous_damage
@@ -1725,8 +1745,14 @@ fn draw_monitor_surface(
         damage,
     );
 
-    let damage_rects =
-        monitor_present_damage_rects(previous_damage, buf_w, buf_h, start_pos, current_pos);
+    let damage_rects = monitor_present_damage_rects(
+        OVERLAY_PLATFORM,
+        previous_damage,
+        buf_w,
+        buf_h,
+        start_pos,
+        current_pos,
+    );
     if !damage_rects.is_empty() {
         let _ = buffer.present_with_damage(&damage_rects);
     } else if buffer.age() == 0 {
@@ -1747,7 +1773,13 @@ type CreatedMonitorWindowSurface = (
     (u32, u32),
 );
 
-fn monitor_window_attributes(width: u32, height: u32, x: i32, y: i32) -> WindowAttributes {
+fn monitor_window_attributes(
+    platform: OverlayPlatform,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+) -> WindowAttributes {
     let attributes = WindowAttributes::default()
         .with_title("RustShot")
         .with_inner_size(PhysicalSize::new(width, height))
@@ -1755,7 +1787,7 @@ fn monitor_window_attributes(width: u32, height: u32, x: i32, y: i32) -> WindowA
         .with_decorations(false)
         .with_window_level(WindowLevel::AlwaysOnTop)
         .with_resizable(false);
-    if cfg!(windows) {
+    if platform == OverlayPlatform::Windows {
         // Borderless fullscreen keeps native monitor bounds through DPI changes.
         attributes.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)))
     } else {
@@ -1771,7 +1803,7 @@ fn create_monitor_window_and_surface(
     x: i32,
     y: i32,
 ) -> Result<CreatedMonitorWindowSurface, String> {
-    let attrs = monitor_window_attributes(width, height, x, y);
+    let attrs = monitor_window_attributes(OVERLAY_PLATFORM, width, height, x, y);
     #[cfg(windows)]
     let attrs = {
         let monitor = event_loop
@@ -2084,13 +2116,18 @@ impl SelectionApp {
         redraw
     }
 
-    fn cursor_redraws(&mut self, monitor_index: usize, position: (i32, i32)) -> Vec<CursorRedraw> {
+    fn cursor_redraws(
+        &mut self,
+        platform: OverlayPlatform,
+        monitor_index: usize,
+        position: (i32, i32),
+    ) -> Vec<CursorRedraw> {
         self.handle_cursor_moved_on_monitor(monitor_index, position)
             .into_iter()
             .map(|index| {
                 // WM_PAINT has lower priority than mouse input on Windows.
                 // Use direct scheduled presentation so input cannot starve the crosshair.
-                if cfg!(windows) {
+                if platform == OverlayPlatform::Windows {
                     CursorRedraw::Present(index)
                 } else {
                     CursorRedraw::Request(index)
@@ -2393,7 +2430,7 @@ impl ApplicationHandler for SelectionApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let new_pos = (position.x as i32, position.y as i32);
-                for redraw in self.cursor_redraws(monitor_index, new_pos) {
+                for redraw in self.cursor_redraws(OVERLAY_PLATFORM, monitor_index, new_pos) {
                     match redraw {
                         CursorRedraw::Present(idx) => self.redraw_scheduler.mark_dirty(idx),
                         CursorRedraw::Request(idx) => self.request_redraw_for_monitor(idx),
@@ -2994,64 +3031,39 @@ where
     // Linear scan is deliberate here: monitor counts are small, and returning
     // the first match also gives a deterministic answer for overlapping or
     // inconsistent screen layouts reported by the OS.
-    let cx = i64::from(cursor_pos.0);
-    let cy = i64::from(cursor_pos.1);
     screens
         .into_iter()
-        .enumerate()
-        .find(|(_, (x, y, width, height))| {
-            let x0 = i64::from(*x);
-            let y0 = i64::from(*y);
-            cx >= x0 && cx < x0 + i64::from(*width) && cy >= y0 && cy < y0 + i64::from(*height)
-        })
-        .map(|(index, _)| index)
+        .position(|rect| screen_contains(rect, cursor_pos))
 }
 
-/// Choose the preferred screen index based on cursor position, then primary, then first.
-///
-/// `screens` is an iterator of `(x, y, width, height, is_primary)` tuples.
-/// If `cursor_pos` is `Some`, the screen containing the cursor is preferred.
-/// Falls back to the primary screen, then to index 0.
-///
-/// Algorithm:
-/// 1. Materialize the iterator once because the cursor and fallback passes need
-///    to inspect the same data more than once.
-/// 2. If a cursor position is available, prefer the screen that contains it.
-/// 3. Otherwise look for the first screen marked primary.
-/// 4. If neither rule picks a screen, fall back to index 0.
-///
-/// Possible improvements:
-/// - Avoid the temporary allocation by passing a reusable slice when this logic
-///   is called from already-materialized screen lists.
-/// - Use weighted heuristics for ambiguous layouts, such as preferring the
-///   largest overlapping screen instead of the first match.
+fn screen_contains((x, y, width, height): (i32, i32, u32, u32), (cx, cy): (i32, i32)) -> bool {
+    cx >= x
+        && i64::from(cx) < logical_end(x, width)
+        && cy >= y
+        && i64::from(cy) < logical_end(y, height)
+}
+
+/// Choose the first screen under the cursor, then the first primary, then the first screen.
+/// Scan once, remembering only the two fallback indices.
 pub fn preferred_screen_index<I>(screens: I, cursor_pos: Option<(i32, i32)>) -> Option<usize>
 where
     I: IntoIterator<Item = (i32, i32, u32, u32, bool)>,
 {
-    let items: Vec<_> = screens.into_iter().collect();
-    if items.is_empty() {
-        return None;
-    }
-
-    // Try cursor position first
-    if let Some(pos) = cursor_pos {
-        let rects = items.iter().map(|&(x, y, w, h, _)| (x, y, w, h));
-        if let Some(idx) = find_screen_index_at_position(rects, pos) {
-            return Some(idx);
+    let mut first = None;
+    let mut primary = None;
+    for (index, (x, y, width, height, is_primary)) in screens.into_iter().enumerate() {
+        if cursor_pos.is_some_and(|pos| screen_contains((x, y, width, height), pos)) {
+            return Some(index);
         }
+        if is_primary {
+            if cursor_pos.is_none() {
+                return Some(index);
+            }
+            primary.get_or_insert(index);
+        }
+        first.get_or_insert(index);
     }
-
-    // Fall back to primary screen
-    if let Some(idx) = items
-        .iter()
-        .position(|&(_, _, _, _, is_primary)| is_primary)
-    {
-        return Some(idx);
-    }
-
-    // Fall back to first screen
-    Some(0)
+    primary.or(first)
 }
 
 #[cfg(test)]
@@ -3805,6 +3817,15 @@ mod tests {
     fn find_screen_index_at_position_negative_monitor_right_boundary_switches_to_next_screen() {
         let screens = vec![(-1920, 0, 1920, 1080), (0, 0, 1920, 1080)];
         assert_eq!(find_screen_index_at_position(screens, (0, 300)), Some(1));
+    }
+
+    #[test]
+    fn preferred_screen_index_stops_at_the_first_definitive_match() {
+        for cursor in [None, Some((4, 4))] {
+            let mut screens = [(0, 0, 10, 10, true), (0, 0, 20, 20, true)].into_iter();
+            assert_eq!(preferred_screen_index(&mut screens, cursor), Some(0));
+            assert_eq!(screens.next(), Some((0, 0, 20, 20, true)));
+        }
     }
 
     #[test]
@@ -7493,8 +7514,11 @@ mod tests {
         assert_eq!(app.current_pos, Some((500, 400)));
 
         // Move cursor to Monitor 1 before starting drag
-        let redraw = app.handle_cursor_moved_on_monitor(1, (300, 250));
-        assert_eq!(redraw, vec![0, 1]);
+        let redraw = app.cursor_redraws(OverlayPlatform::Other, 1, (300, 250));
+        assert!(matches!(
+            redraw.as_slice(),
+            [CursorRedraw::Request(0), CursorRedraw::Request(1)]
+        ));
         assert_eq!(app.active_monitor, 1);
         assert_eq!(app.current_pos, Some((300, 250)));
 
@@ -7507,7 +7531,9 @@ mod tests {
         let drag_redraw = app.handle_cursor_moved_on_monitor(1, (700, 550));
         assert_eq!(drag_redraw, vec![1]);
         assert_eq!(app.current_pos, Some((700, 550)));
-        assert!(app.cursor_redraws(1, (700, 550)).is_empty());
+        assert!(app
+            .cursor_redraws(OverlayPlatform::Other, 1, (700, 550))
+            .is_empty());
 
         assert!(app.handle_mouse_release());
         assert!(!app.handle_mouse_release());
@@ -7562,6 +7588,19 @@ mod tests {
         assert!(scheduler.take_due(now + interval * 2).is_empty());
         scheduler.mark_dirty(2);
         assert_eq!(scheduler.take_due(now + Duration::from_secs(1)), vec![2]);
+    }
+
+    #[test]
+    fn redraw_batches_preserve_first_seen_order_across_frames() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(10);
+        let mut scheduler = OverlayRedrawScheduler::new(interval);
+        for now in [start, start + interval] {
+            for id in (0..256).rev().chain(0..256) {
+                scheduler.mark_dirty(id);
+            }
+            assert_eq!(scheduler.take_due(now), (0..256).rev().collect::<Vec<_>>());
+        }
     }
 
     #[test]
@@ -7629,7 +7668,6 @@ mod tests {
         assert_eq!((fallback.0.get(), fallback.1.get()), physical_size);
     }
 
-    #[cfg(windows)]
     #[test]
     fn windows_crosshair_presentation_never_exposes_half_updated_lines() {
         const WIDTH: usize = 24;
@@ -7663,7 +7701,16 @@ mod tests {
 
         // The Windows backend performs a separate BitBlt for every damage rect.
         // Every intermediate visible image must contain a complete crosshair.
-        for rect in monitor_present_damage_rects(damage, WIDTH, HEIGHT, None, Some((20, 15))) {
+        let rects = monitor_present_damage_rects(
+            OverlayPlatform::Windows,
+            damage,
+            WIDTH,
+            HEIGHT,
+            None,
+            Some((20, 15)),
+        );
+        assert_eq!(rects.len(), 1);
+        for rect in rects {
             for y in rect.y as usize..(rect.y + rect.height.get()) as usize {
                 let start = y * WIDTH + rect.x as usize;
                 let end = start + rect.width.get() as usize;
@@ -7687,30 +7734,27 @@ mod tests {
     #[test]
     fn overlay_uses_physical_monitor_bounds_without_decorations() {
         // A 125% DPI transition must not shrink this overlay to 1536x864.
-        let attributes = monitor_window_attributes(1920, 1080, 1920, 0);
-        assert!(!attributes.decorations);
-        assert!(!attributes.resizable);
-        assert_eq!(attributes.window_level, WindowLevel::AlwaysOnTop);
-        #[cfg(windows)]
-        assert!(matches!(
-            attributes.fullscreen,
-            Some(winit::window::Fullscreen::Borderless(_))
-        ));
-        #[cfg(not(windows))]
-        assert!(attributes.fullscreen.is_none());
-        assert_eq!(
-            attributes.inner_size,
-            Some(winit::dpi::Size::Physical(PhysicalSize::new(1920, 1080)))
-        );
-        assert_eq!(
-            attributes.position,
-            Some(winit::dpi::Position::Physical(PhysicalPosition::new(
-                1920, 0
-            )))
-        );
+        for platform in [OverlayPlatform::Windows, OverlayPlatform::Other] {
+            let attributes = monitor_window_attributes(platform, 1920, 1080, 1920, 0);
+            assert!(!attributes.decorations);
+            assert!(!attributes.resizable);
+            assert_eq!(attributes.window_level, WindowLevel::AlwaysOnTop);
+            let fullscreen = (platform == OverlayPlatform::Windows)
+                .then_some(winit::window::Fullscreen::Borderless(None));
+            assert_eq!(attributes.fullscreen, fullscreen);
+            assert_eq!(
+                attributes.inner_size,
+                Some(winit::dpi::Size::Physical(PhysicalSize::new(1920, 1080)))
+            );
+            assert_eq!(
+                attributes.position,
+                Some(winit::dpi::Position::Physical(PhysicalPosition::new(
+                    1920, 0
+                )))
+            );
+        }
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn moving_the_crosshair_presents_only_its_old_and_new_lines() {
         let last = OverlayDamage {
@@ -7718,7 +7762,8 @@ mod tests {
             start_pos: None,
             current_pos: Some((2, 3)),
         };
-        let rects = monitor_present_damage_rects(last, 20, 10, None, Some((8, 6)));
+        let rects =
+            monitor_present_damage_rects(OverlayPlatform::Other, last, 20, 10, None, Some((8, 6)));
         let lines: Vec<_> = rects
             .iter()
             .map(|r| (r.x, r.y, r.width.get(), r.height.get()))
@@ -7729,7 +7774,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn crosshair_tracks_rapid_mouse_input_without_waiting_for_paint_events() {
         const WIDTH: usize = 24;
@@ -7753,20 +7797,26 @@ mod tests {
         for step in 0..128 {
             let monitor = (step / 8) % 2;
             let position = ((step * 17 % WIDTH) as i32, (step * 11 % HEIGHT) as i32);
-            for redraw in app.cursor_redraws(monitor, position) {
-                if let CursorRedraw::Present(index) = redraw {
-                    let current_pos = (index == app.active_monitor).then_some(position);
-                    update_selection_overlay_frame(
-                        &mut buffers[index],
-                        WIDTH,
-                        HEIGHT,
-                        &background,
-                        WIDTH,
-                        None,
-                        current_pos,
-                        &mut damages[index],
-                    );
-                }
+            let affected = if app.active_monitor == monitor {
+                vec![monitor]
+            } else {
+                vec![app.active_monitor, monitor]
+            };
+            let redraws = app.cursor_redraws(OverlayPlatform::Windows, monitor, position);
+            assert_eq!(redraws.len(), affected.len());
+            for (redraw, index) in redraws.into_iter().zip(affected) {
+                assert!(matches!(redraw, CursorRedraw::Present(i) if i == index));
+                let current_pos = (index == app.active_monitor).then_some(position);
+                update_selection_overlay_frame(
+                    &mut buffers[index],
+                    WIDTH,
+                    HEIGHT,
+                    &background,
+                    WIDTH,
+                    None,
+                    current_pos,
+                    &mut damages[index],
+                );
             }
 
             let mut expected = background.clone();
@@ -7790,7 +7840,9 @@ mod tests {
             );
         }
 
-        assert!(app.cursor_redraws(1, app.current_pos.unwrap()).is_empty());
+        assert!(app
+            .cursor_redraws(OverlayPlatform::Windows, 1, app.current_pos.unwrap())
+            .is_empty());
     }
 
     #[test]
@@ -8137,12 +8189,13 @@ mod tests {
         app.setup_error = Some("surface unavailable".into());
         app.cancelled = true;
         assert_eq!(
-            finish_selection_overlay(app, |_| ()).unwrap_err(),
+            finish_selection_overlay(app, SelectionApp::take_selected_monitor_capture).unwrap_err(),
             "surface unavailable"
         );
         let idle = SelectionApp::new(Vec::new(), 0, 0, 0, 0);
         assert_eq!(
-            finish_selection_overlay(idle, |_| ()).unwrap_err(),
+            finish_selection_overlay(idle, SelectionApp::take_selected_monitor_capture)
+                .unwrap_err(),
             "No region selected"
         );
     }
@@ -8327,7 +8380,8 @@ mod tests {
                 app.window_event(active, first, size(1));
                 assert!(app.surface.is_none());
                 assert_eq!(
-                    finish_selection_overlay(app, |app| app.selected_monitor).unwrap_err(),
+                    finish_selection_overlay(app, SelectionApp::take_selected_monitor_capture)
+                        .unwrap_err(),
                     "Selection cancelled"
                 );
             });

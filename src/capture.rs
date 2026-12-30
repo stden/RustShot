@@ -271,19 +271,7 @@ pub fn capture_screenshot_in_dir(
     let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
     let idx = match screen_index {
         Some(requested) => resolve_screen_index(screens.len(), Some(requested))?,
-        None => {
-            // Prefer the screen under the cursor, fall back to primary
-            let cursor_pos = crate::selection::get_cursor_position().ok();
-            let screen_rects: Vec<_> = screens
-                .iter()
-                .map(|s| {
-                    let info = &s.display_info;
-                    (info.x, info.y, info.width, info.height, info.is_primary)
-                })
-                .collect();
-            crate::selection::preferred_screen_index(screen_rects, cursor_pos)
-                .ok_or_else(|| "No screens detected".to_string())?
-        }
+        None => screen_at_cursor(&screens, crate::selection::get_cursor_position().ok())?,
     };
 
     capture_screenshot_with(
@@ -293,9 +281,7 @@ pub fn capture_screenshot_in_dir(
             let captured = screens[idx]
                 .capture()
                 .map_err(|e| format!("Failed to capture screen: {}", e))?;
-            // Convert from screenshots' image version to ours via raw bytes
-            image::RgbaImage::from_raw(captured.width(), captured.height(), captured.into_raw())
-                .ok_or_else(|| "Failed to convert captured image".to_string())
+            captured_rgba(captured.width(), captured.height(), captured.into_raw())
         },
         output,
         format,
@@ -303,6 +289,21 @@ pub fn capture_screenshot_in_dir(
         ensure_parent_directory,
         |image, path, _image_format| save_image_optimized(image, path, format),
     )
+}
+
+fn screen_at_cursor(screens: &[Screen], cursor: Option<(i32, i32)>) -> Result<usize, String> {
+    let rectangles = screens.iter().map(|screen| {
+        let info = &screen.display_info;
+        (info.x, info.y, info.width, info.height, info.is_primary)
+    });
+    crate::selection::preferred_screen_index(rectangles, cursor)
+        .ok_or_else(|| "No screens detected".to_string())
+}
+
+/// Transfer the captured pixels between the two versions of the image crate.
+fn captured_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<image::RgbaImage, String> {
+    image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| "Failed to convert captured image".to_string())
 }
 
 /// Capture a full-desktop screenshot through the desktop portal (Wayland sessions).
@@ -748,7 +749,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_image_optimized_reports_buffered_write_failures() {
-        if !Path::new("/dev/full").exists() {
+        use std::os::unix::fs::FileTypeExt;
+        if !fs::metadata("/dev/full").is_ok_and(|m| m.file_type().is_char_device()) {
             return;
         }
 
@@ -770,6 +772,21 @@ mod tests {
             );
             assert!(result.unwrap_err().contains("Failed to save screenshot"));
         }
+
+        // Exceed the writer buffer so the encoder itself encounters the error.
+        let image = image::RgbaImage::new(256, 256);
+        let error = save_image_optimized(&image, Path::new("/dev/full"), Format::Bmp).unwrap_err();
+        assert!(error.starts_with("Failed to save screenshot: "), "{error}");
+    }
+
+    #[test]
+    fn missing_displays_and_short_pixel_buffers_report_capture_errors() {
+        assert_eq!(
+            screen_at_cursor(&[], None).unwrap_err(),
+            "No screens detected"
+        );
+        let error = captured_rgba(2, 1, vec![1, 2, 3, 4]).unwrap_err();
+        assert_eq!(error, "Failed to convert captured image");
     }
 
     #[test]
@@ -1333,102 +1350,79 @@ mod tests {
         assert_eq!(result, output);
     }
 
+    // Fail at the last expected stage and check that later callbacks are skipped.
+    // An empty trace means screen validation itself should reject the request.
+    fn assert_capture_failure(
+        count: usize,
+        index: Option<usize>,
+        output: Option<&str>,
+        expected: &[&str],
+        message: &str,
+    ) {
+        let calls = RefCell::new(Vec::new());
+        let visit = |stage: &'static str| {
+            calls.borrow_mut().push(stage);
+            if Some(&stage) == expected.last() {
+                Err(message.to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let result = capture_screenshot_with(
+            count,
+            index,
+            || visit("capture"),
+            output.map(PathBuf::from),
+            Format::Png,
+            Path::new("."),
+            |_| visit("ensure_dir"),
+            |_, _, _| visit("save"),
+        );
+        assert_eq!(result.unwrap_err(), message);
+        assert_eq!(calls.into_inner(), expected);
+    }
+
     #[test]
     fn capture_screenshot_with_reports_capture_error() {
-        let result = capture_screenshot_with(
-            1,
-            None,
-            || Err("capture failed".to_string()),
-            None,
-            Format::Png,
-            &PathBuf::from("."),
-            |_| Ok(()),
-            |_: &(), _, _| Ok(()),
-        );
-
-        assert_eq!(result, Err("capture failed".to_string()));
+        assert_capture_failure(1, None, None, &["capture"], "capture failed");
     }
 
     #[test]
     fn capture_screenshot_with_reports_save_error() {
-        let result = capture_screenshot_with(
+        assert_capture_failure(
             1,
             None,
-            || Ok(()),
-            Some(PathBuf::from("out.png")),
-            Format::Png,
-            &PathBuf::from("."),
-            |_| Ok(()),
-            |_, _, _| Err("save failed".to_string()),
+            Some("out.png"),
+            &["capture", "ensure_dir", "save"],
+            "save failed",
         );
-
-        assert_eq!(result, Err("save failed".to_string()));
     }
 
     #[test]
     fn capture_screenshot_with_reports_directory_error() {
-        let save_called = Cell::new(false);
-        let result = capture_screenshot_with(
+        assert_capture_failure(
             1,
             None,
-            || Ok(()),
-            Some(PathBuf::from("out.png")),
-            Format::Png,
-            &PathBuf::from("."),
-            |_| Err("mkdir failed".to_string()),
-            |_, _, _| {
-                save_called.set(true);
-                Ok(())
-            },
+            Some("out.png"),
+            &["capture", "ensure_dir"],
+            "mkdir failed",
         );
-
-        assert_eq!(result, Err("mkdir failed".to_string()));
-        assert!(!save_called.get());
     }
 
     #[test]
     fn capture_screenshot_with_reports_invalid_screen_index() {
-        let capture_called = Cell::new(false);
-        let result = capture_screenshot_with(
+        assert_capture_failure(
             1,
             Some(5),
-            || {
-                capture_called.set(true);
-                Ok(())
-            },
             None,
-            Format::Bmp,
-            &PathBuf::from("."),
-            |_| Ok(()),
-            |_, _, _| Ok(()),
+            &[],
+            "Screen index 5 is out of range (0-0)",
         );
-
-        assert_eq!(
-            result,
-            Err("Screen index 5 is out of range (0-0)".to_string())
-        );
-        assert!(!capture_called.get());
     }
 
     #[test]
     fn capture_screenshot_with_reports_no_screens_detected() {
-        let capture_called = Cell::new(false);
-        let result = capture_screenshot_with(
-            0,
-            None,
-            || {
-                capture_called.set(true);
-                Ok(())
-            },
-            None,
-            Format::Png,
-            &PathBuf::from("."),
-            |_| Ok(()),
-            |_, _, _| Ok(()),
-        );
-
-        assert_eq!(result, Err("No screens detected".to_string()));
-        assert!(!capture_called.get());
+        assert_capture_failure(0, None, None, &[], "No screens detected");
     }
 
     #[test]
@@ -1769,24 +1763,7 @@ mod tests {
 
     #[test]
     fn capture_screenshot_with_capture_error_prevents_save() {
-        let save_called = Cell::new(false);
-        let _ = capture_screenshot_with(
-            1,
-            None,
-            || Err::<(), _>("capture boom".to_string()),
-            Some(PathBuf::from("out.png")),
-            Format::Png,
-            &PathBuf::from("."),
-            |_| Ok(()),
-            |_: &(), _, _| {
-                save_called.set(true);
-                Ok(())
-            },
-        );
-        assert!(
-            !save_called.get(),
-            "save should not be called after capture error"
-        );
+        assert_capture_failure(1, None, Some("out.png"), &["capture"], "capture boom");
     }
 
     // --- resolve_output_path with different formats ---
@@ -2148,67 +2125,34 @@ mod tests {
 
     #[test]
     fn capture_screenshot_with_save_failure_propagates() {
-        let result = capture_screenshot_with(
+        assert_capture_failure(
             1,
             Some(0),
-            || Ok(vec![0u8; 4]),
             None,
-            Format::Png,
-            std::path::Path::new("/tmp"),
-            |_| Ok(()),
-            |_img: &Vec<u8>, _path: &std::path::Path, _fmt: ImageFormat| {
-                Err("disk full".to_string())
-            },
+            &["capture", "ensure_dir", "save"],
+            "disk full",
         );
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("disk full"));
     }
 
     #[test]
     fn capture_screenshot_with_capture_failure_propagates() {
-        let result = capture_screenshot_with::<_, _, _, Vec<u8>>(
-            1,
-            Some(0),
-            || Err("no screen".to_string()),
-            None,
-            Format::Png,
-            std::path::Path::new("/tmp"),
-            |_| Ok(()),
-            |_img, _path, _fmt| Ok(()),
-        );
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("no screen"));
+        assert_capture_failure(1, Some(0), None, &["capture"], "no screen");
     }
 
     #[test]
     fn capture_screenshot_with_ensure_dir_failure_propagates() {
-        let result = capture_screenshot_with(
+        assert_capture_failure(
             1,
             Some(0),
-            || Ok(vec![0u8; 4]),
             None,
-            Format::Png,
-            std::path::Path::new("/tmp"),
-            |_| Err("permission denied".to_string()),
-            |_img: &Vec<u8>, _path: &std::path::Path, _fmt: ImageFormat| Ok(()),
+            &["capture", "ensure_dir"],
+            "permission denied",
         );
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("permission denied"));
     }
 
     #[test]
     fn capture_screenshot_with_zero_screens_returns_error() {
-        let result = capture_screenshot_with(
-            0,
-            None,
-            || Ok(vec![0u8; 4]),
-            None,
-            Format::Png,
-            std::path::Path::new("/tmp"),
-            |_| Ok(()),
-            |_img: &Vec<u8>, _path: &std::path::Path, _fmt: ImageFormat| Ok(()),
-        );
-        assert!(result.is_err());
+        assert_capture_failure(0, Some(0), Some("out.png"), &[], "No screens detected");
     }
 
     // =========================================================================
@@ -3355,24 +3299,12 @@ mod tests {
 
     #[test]
     fn capture_screenshot_with_capture_error_prevents_ensure_dir() {
-        // When capture fails, ensure_dir should never be called
-        let ensure_called = Cell::new(false);
-        let _ = capture_screenshot_with(
-            1,
-            None,
-            || Err::<(), _>("hardware failure".to_string()),
-            Some(PathBuf::from("out.png")),
-            Format::Png,
-            &PathBuf::from("."),
-            |_| {
-                ensure_called.set(true);
-                Ok(())
-            },
-            |_: &(), _, _| Ok(()),
-        );
-        assert!(
-            !ensure_called.get(),
-            "ensure_dir should not be called when capture fails"
+        assert_capture_failure(
+            2,
+            Some(1),
+            Some("out.png"),
+            &["capture"],
+            "hardware failure",
         );
     }
 
@@ -3380,25 +3312,12 @@ mod tests {
 
     #[test]
     fn capture_screenshot_with_dir_error_prevents_save_and_returns_error() {
-        let save_called = Cell::new(false);
-        let result = capture_screenshot_with(
+        assert_capture_failure(
             2,
             Some(0),
-            || Ok("image-data"),
-            Some(PathBuf::from("nested/shot.png")),
-            Format::Png,
-            &PathBuf::from("."),
-            |_| Err("permission denied".to_string()),
-            |_, _, _| {
-                save_called.set(true);
-                Ok(())
-            },
-        );
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("permission denied"));
-        assert!(
-            !save_called.get(),
-            "save should not be called when ensure_dir fails"
+            Some("nested/shot.png"),
+            &["capture", "ensure_dir"],
+            "permission denied",
         );
     }
 
@@ -3834,12 +3753,29 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn portal_response(
+        result: Result<PathBuf, String>,
+    ) -> impl FnOnce() -> Result<PathBuf, String> {
+        move || result
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn portal_cleanup_does_not_remove_directories_or_mask_decode_errors() {
+        if !crate::desktop_test::run_in_session("tty") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("shot.png");
+        let log = dir.path().join("warnings.log");
+        simplelog::WriteLogger::init(
+            log::LevelFilter::Warn,
+            simplelog::Config::default(),
+            fs::File::create(&log).unwrap(),
+        )
+        .unwrap();
         let error = capture_screenshot_via_portal_with(
-            || Ok(dir.path().to_owned()),
+            portal_response(Ok(dir.path().to_owned())),
             Some(output.clone()),
             Format::Png,
             dir.path(),
@@ -3848,6 +3784,10 @@ mod tests {
         assert!(error.contains("Failed to read the screenshot"), "{error}");
         assert!(dir.path().exists());
         assert!(!output.exists());
+        log::logger().flush();
+        let warnings = fs::read_to_string(log).unwrap();
+        assert!(warnings.contains("Failed to remove portal screenshot"));
+        assert!(warnings.contains(&dir.path().display().to_string()));
     }
 
     #[cfg(target_os = "linux")]
@@ -3859,7 +3799,7 @@ mod tests {
         let output = root.join("shot.jpg");
 
         let saved = capture_screenshot_via_portal_with(
-            || Ok(portal_file.clone()),
+            portal_response(Ok(portal_file.clone())),
             Some(output.clone()),
             Format::Jpg,
             &root,
@@ -3880,7 +3820,7 @@ mod tests {
         let screenshots_dir = root.join("Pictures").join("RustShot");
 
         let err = capture_screenshot_via_portal_with(
-            || Err("Screenshot cancelled".to_string()),
+            portal_response(Err("Screenshot cancelled".to_string())),
             None,
             Format::Png,
             &screenshots_dir,
@@ -3904,7 +3844,7 @@ mod tests {
         let output = root.join("shot.png");
 
         let err = capture_screenshot_via_portal_with(
-            || Ok(portal_file.clone()),
+            portal_response(Ok(portal_file.clone())),
             Some(output.clone()),
             Format::Png,
             &root,
@@ -3925,7 +3865,7 @@ mod tests {
         write_test_png(&shared);
 
         let saved = capture_screenshot_via_portal_with(
-            || Ok(shared.clone()),
+            portal_response(Ok(shared.clone())),
             Some(shared.clone()),
             Format::Png,
             &root,
@@ -3954,7 +3894,7 @@ mod tests {
             };
 
             capture_screenshot_via_portal_with(
-                || Ok(portal_file.clone()),
+                portal_response(Ok(portal_file.clone())),
                 Some(output.clone()),
                 Format::Png,
                 &root,
@@ -3977,7 +3917,7 @@ mod tests {
         std::fs::write(&blocker, b"not a folder").unwrap();
 
         let err = capture_screenshot_via_portal_with(
-            || Ok(portal_file.clone()),
+            portal_response(Ok(portal_file.clone())),
             Some(blocker.join("shot.png")),
             Format::Png,
             &root,

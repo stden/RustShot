@@ -12,7 +12,10 @@ fn headless_command(home: &std::path::Path) -> Command {
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home)
         .env("XDG_SESSION_TYPE", "wayland")
-        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/proc/self/missing-bus")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proc/self/missing-bus",
+        )
         .env("GDK_BACKEND", "x11")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
@@ -23,14 +26,20 @@ fn headless_command(home: &std::path::Path) -> Command {
 fn assert_error(output: Output, expected: &str) {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(expected),
+        "{output:?}"
+    );
 }
 
 #[test]
 fn wayland_rejects_unsupported_modes_before_contacting_the_portal() {
     let home = tempfile::tempdir().unwrap();
     for (args, reason) in [
-        (&["--list"][..], "Screen listing is not available on Wayland"),
+        (
+            &["--list"][..],
+            "Screen listing is not available on Wayland",
+        ),
         (&["--screen", "1"], "Capturing one screen (--screen 1)"),
         (&["--window"], rustshot::portal::WINDOW_CAPTURE_UNSUPPORTED),
         (&["--cli"], "Cannot reach the desktop session bus"),
@@ -49,7 +58,10 @@ fn wayland_rejects_unsupported_modes_before_contacting_the_portal() {
 fn unsupported_child_modes_report_errors_without_writing_image_data() {
     let home = tempfile::tempdir().unwrap();
     for (mode, reason) in [
-        ("--select", "Interactive region selection is not available on Wayland"),
+        (
+            "--select",
+            "Interactive region selection is not available on Wayland",
+        ),
         ("--select-record", "Recording is only supported on Windows"),
     ] {
         let output = headless_command(home.path())
@@ -59,8 +71,23 @@ fn unsupported_child_modes_report_errors_without_writing_image_data() {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains(reason), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
     }
+}
+
+#[test]
+fn x11_enumeration_errors_reach_stderr_even_when_the_log_is_unwritable() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("RustShot"), b"occupied").unwrap();
+    let output = headless_command(home.path())
+        .env("XDG_SESSION_TYPE", "x11")
+        .arg("--list")
+        .output()
+        .unwrap();
+    assert_error(output, "Failed to get screens:");
 }
 
 #[test]
@@ -78,7 +105,9 @@ fn invalid_saved_shortcuts_stop_tray_startup() {
     let path = rustshot::settings::settings_path();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, r#"{"window_hotkey":"PrintScreen"}"#).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_RustShot")).output().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_RustShot"))
+        .output()
+        .unwrap();
     assert_error(output, "Screenshot and Active window use the same shortcut");
 }
 

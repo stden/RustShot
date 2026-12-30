@@ -25,9 +25,12 @@ fn clipboard_round_trip_preserves_pixel_order_and_transparency() {
     let pixels = vec![10, 20, 30, 255, 40, 50, 60, 128];
     let image = image::RgbaImage::from_raw(2, 1, pixels.clone()).unwrap();
     latency::copy_image_to_clipboard(&mut clipboard, image).unwrap();
-    let error = latency::copy_image_to_clipboard(&mut clipboard, image::RgbaImage::new(0, 0))
-        .unwrap_err();
-    assert!(error.starts_with("Failed to copy to clipboard: "), "{error}");
+    let error =
+        latency::copy_image_to_clipboard(&mut clipboard, image::RgbaImage::new(0, 0)).unwrap_err();
+    assert!(
+        error.starts_with("Failed to copy to clipboard: "),
+        "{error}"
+    );
     let actual = clipboard.get_image().unwrap();
     assert_eq!((actual.width, actual.height), (2, 1));
     assert_eq!(actual.bytes.as_ref(), pixels);

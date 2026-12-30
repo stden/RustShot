@@ -1,9 +1,9 @@
 //! Re-run the calling test on a private session bus and (for X11) a fresh
 //! display. Never change the environment shared by other tests.
-use std::{env, process::Command};
+use std::{env, os::unix::fs::PermissionsExt, process::Command};
 
 pub fn run_on_private_display() -> bool {
-    run_on_private_display_with_depth(24)
+    run_in_session("x11")
 }
 
 pub fn run_on_private_display_with_depth(depth: u8) -> bool {
@@ -11,7 +11,11 @@ pub fn run_on_private_display_with_depth(depth: u8) -> bool {
 }
 
 pub fn run_in_session(session: &str) -> bool {
-    run_child(session, 24)
+    if session == "x11" {
+        run_on_private_display_with_depth(24)
+    } else {
+        run_child(session, 0)
+    }
 }
 
 fn run_child(session: &str, depth: u8) -> bool {
@@ -28,21 +32,42 @@ fn run_child(session: &str, depth: u8) -> bool {
     } else {
         &[]
     };
-    for tool in ["dbus-run-session", "dbus-daemon", "timeout"].iter().chain(display_tools) {
+    let session_tools = if session == "tty" {
+        &["timeout"][..]
+    } else {
+        &["dbus-run-session", "dbus-daemon", "timeout"]
+    };
+    for tool in session_tools.iter().chain(display_tools) {
         if !env::split_paths(&path).any(|dir| dir.join(tool).is_file()) {
             eprintln!("Skipping {test} because {tool} is unavailable");
             return false;
         }
     }
 
-    let home = tempfile::tempdir().unwrap();
-    let mut command = Command::new("dbus-run-session");
-    command.arg("--");
-    if session == "x11" {
-        command.args(["xvfb-run", "-a", "-s"]).arg(format!("-screen 0 320x240x{depth} -noreset"));
-    }
+    let home = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let mut command = if session == "tty" {
+        let mut command = Command::new("timeout");
+        command.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/proc/self/missing-bus",
+        );
+        command
+    } else {
+        let mut command = Command::new("dbus-run-session");
+        command.arg("--");
+        if session == "x11" {
+            command
+                .args(["xvfb-run", "-a", "-s"])
+                .arg(format!("-screen 0 320x240x{depth} -noreset"));
+        }
+        command.arg("timeout");
+        command
+    };
     let output = command
-        .args(["timeout", "-k", "2", "20"])
+        .args(["-k", "2", "20"])
         .arg(env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, test)

@@ -73,14 +73,19 @@ pub fn summarize(samples: &[Duration]) -> Option<Percentiles> {
     if samples.is_empty() {
         return None;
     }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let count = sorted.len();
+    // Partition twice in linear time. The median is in the lower partition
+    // (including p95 for a singleton), and the maximum is in the upper one.
+    let count = samples.len();
+    let mut values = samples.to_vec();
+    let rank95 = count - count / 20 - 1;
+    let (_, &mut p95, above) = values.select_nth_unstable(rank95);
+    let worst = above.iter().copied().max().unwrap_or(p95);
+    let (_, &mut p50, _) = values[..=rank95].select_nth_unstable((count - 1) / 2);
     Some(Percentiles {
         count,
-        p50: sorted[(count - 1) / 2],
-        p95: sorted[count - count / 20 - 1],
-        worst: sorted[count - 1],
+        p50,
+        p95,
+        worst,
     })
 }
 
@@ -203,6 +208,21 @@ mod tests {
         assert_eq!(summary.p95, Duration::from_millis(19));
         assert_eq!(summary.worst, Duration::from_millis(20));
         assert_eq!(samples, original);
+    }
+
+    #[test]
+    fn percentile_selection_matches_sorted_ranks_at_every_boundary() {
+        let mut samples = Vec::new();
+        for n in 1..=201 {
+            samples.push(Duration::from_micros((n * 37 % 53) as u64));
+            let mut sorted = samples.clone();
+            sorted.sort_unstable();
+            let actual = summarize(&samples).unwrap();
+            assert_eq!(actual.count, n);
+            assert_eq!(actual.p50, sorted[n.div_ceil(2) - 1]);
+            assert_eq!(actual.p95, sorted[(95 * n).div_ceil(100) - 1]);
+            assert_eq!(actual.worst, sorted[n - 1]);
+        }
     }
 
     #[test]

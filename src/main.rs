@@ -1170,35 +1170,45 @@ fn main() {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    fn run_capture_spies(args: Args) -> (String, Cell<bool>, Cell<bool>) {
-        let capture_called = Cell::new(false);
-        let window_called = Cell::new(false);
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| {
-                capture_called.set(true);
-                Ok(PathBuf::from("screen.png"))
-            },
-            |_, _| {
-                window_called.set(true);
-                Ok(PathBuf::from("window.png"))
-            },
-        )
-        .unwrap();
-        (result, capture_called, window_called)
+    fn screen_spy(
+        calls: &Cell<u32>,
+    ) -> impl Fn(Option<PathBuf>, capture::Format, Option<usize>) -> Result<PathBuf, String> + '_
+    {
+        move |_, _, _| {
+            calls.set(calls.get() + 1);
+            Ok(PathBuf::from("screen.png"))
+        }
     }
 
-    fn assert_listing_skips_capture(args: Args) {
+    fn window_spy(
+        calls: &Cell<u32>,
+    ) -> impl Fn(Option<PathBuf>, capture::Format) -> Result<PathBuf, String> + '_ {
+        move |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(PathBuf::from("window.png"))
+        }
+    }
+
+    fn run_capture_spies(args: Args, format_explicit: bool) -> (Result<String, String>, u32, u32) {
+        let screens = Cell::new(0);
+        let windows = Cell::new(0);
         let result = run_cli_with_capture_using_settings(
             args,
             &settings::Settings::default(),
-            false,
-            |_, _, _| unreachable!("capture handler should not run when listing screens"),
-            |_, _| unreachable!("window handler should not run when listing screens"),
-        )
-        .unwrap();
+            format_explicit,
+            screen_spy(&screens),
+            window_spy(&windows),
+        );
+        (result, screens.get(), windows.get())
+    }
 
-        assert!(result.starts_with("Available screens:"));
+    fn assert_listing_skips_capture(args: Args, format_explicit: bool) {
+        let (result, screens, windows) = run_capture_spies(args, format_explicit);
+        assert_eq!(
+            result,
+            capture::list_screens_checked().map(format_screen_list_output)
+        );
+        assert_eq!((screens, windows), (0, 0));
     }
 
     /// Default flags for pure CLI tests; individual cases override their trigger.
@@ -1286,6 +1296,7 @@ mod tests {
             return;
         }
 
+        init_logging();
         let mut app = RustShotApp::new().unwrap();
         let mut saved = settings::load_settings();
         app.refresh_hotkeys();
@@ -1312,6 +1323,12 @@ mod tests {
         app.refresh_hotkeys();
         assert_eq!(app.hotkeys.bindings(), &saved.hotkeys);
         assert_eq!(settings::load_settings(), saved);
+        log::logger().flush();
+        let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
+        assert!(
+            log.contains("The previous shortcuts were restored"),
+            "{log}"
+        );
     }
 
     #[test]
@@ -1329,22 +1346,24 @@ mod tests {
             id: key.id(),
             state: HotKeyState::Pressed,
         };
+        let old_shortcut = pressed("PrintScreen".parse().unwrap());
+        assert!(tray_commands(keys, [old_shortcut], []).next().is_none());
         let shortcuts = [
             pressed(window),
             GlobalHotKeyEvent {
                 state: HotKeyState::Released,
                 ..pressed(window)
             },
-            pressed("PrintScreen".parse().unwrap()),
-            pressed(record),
+            old_shortcut,
             pressed(capture),
+            pressed(record),
         ];
         let menu = [tray::MENU_OPEN_FOLDER, "unknown", tray::MENU_EXIT]
             .map(|id| tray_icon::menu::MenuEvent { id: id.into() });
 
         assert_eq!(
             tray_commands(keys, shortcuts, menu).collect::<Vec<_>>(),
-            [CaptureWindow, ToggleRecording, Capture, OpenFolder, Exit]
+            [CaptureWindow, Capture, ToggleRecording, OpenFolder, Exit]
         );
     }
 
@@ -1356,16 +1375,18 @@ mod tests {
         ] {
             let explicit = cli_format_flag_present_in(&raw);
             let args = Args::parse_from(&raw);
+            let screens = Cell::new(0);
             let result = run_cli_with_capture_using_settings(
                 args,
                 &settings::Settings::default(),
                 explicit,
-                |_, _, _| panic!("active-window capture expected"),
+                screen_spy(&screens),
                 |output, format| {
                     assert!(matches!(format, capture::Format::Jpg));
                     Ok(output.unwrap())
                 },
             );
+            assert_eq!(screens.get(), 0);
             assert!(result.unwrap().contains("out.png"));
         }
     }
@@ -1393,24 +1414,28 @@ mod tests {
 
     #[test]
     fn absent_owned_child_does_not_check_status() {
-        let mut child: Option<()> = None;
-
-        assert!(
-            !owned_child_is_running_with(&mut child, |_| -> io::Result<Option<()>> {
-                panic!("No child should be inspected")
-            })
-            .unwrap()
-        );
+        let checked = Cell::new(0);
+        let check = |_: &mut ()| -> io::Result<Option<()>> {
+            checked.set(checked.get() + 1);
+            Ok(None)
+        };
+        let mut child = None;
+        assert!(!owned_child_is_running_with(&mut child, check).unwrap());
+        assert_eq!(checked.get(), 0);
+        child = Some(());
+        assert!(owned_child_is_running_with(&mut child, check).unwrap());
+        assert_eq!(checked.get(), 1);
     }
 
-    /// Test helper: wraps run_cli_with_capture with a dummy window capture fn.
+    /// Screen capture must never invoke the window backend.
     fn run_cli_with_capture_test<F>(args: Args, capture_fn: F) -> Result<String, String>
     where
         F: Fn(Option<PathBuf>, capture::Format, Option<usize>) -> Result<PathBuf, String>,
     {
-        run_cli_with_capture(args, capture_fn, |_, _| {
-            Err("window capture not used in test".to_string())
-        })
+        let windows = Cell::new(0);
+        let result = run_cli_with_capture(args, capture_fn, window_spy(&windows));
+        assert_eq!(windows.get(), 0);
+        result
     }
 
     fn decide_app_mode(args: &Args) -> AppMode {
@@ -1423,11 +1448,7 @@ mod tests {
             list: true,
             ..test_args()
         };
-
-        let output =
-            run_cli_with_capture_test(args, |_, _, _| unreachable!("capture fn should not run"))
-                .unwrap();
-        assert!(output.starts_with("Available screens:"));
+        assert_listing_skips_capture(args, true);
     }
 
     #[test]
@@ -1614,22 +1635,21 @@ mod tests {
         assert!(err.contains("custom registration failure"));
     }
 
+    fn clipboard_spy(
+        copied: &Cell<Option<(u32, u32)>>,
+    ) -> impl Fn(image::RgbaImage) -> Result<(), String> + '_ {
+        move |image| {
+            assert!(copied.replace(Some(image.dimensions())).is_none());
+            Ok(())
+        }
+    }
+
     #[test]
     fn run_selection_with_clipboard_copies_image() {
-        let copied = Cell::new(false);
-        let image = image::RgbaImage::new(2, 3);
-        run_selection_with_clipboard(
-            || Ok(image.clone()),
-            |img| {
-                copied.set(true);
-                assert_eq!(img.width(), 2);
-                assert_eq!(img.height(), 3);
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        assert!(copied.get());
+        let copied = Cell::new(None);
+        run_selection_with_clipboard(|| Ok(image::RgbaImage::new(2, 3)), clipboard_spy(&copied))
+            .unwrap();
+        assert_eq!(copied.get(), Some((2, 3)));
     }
 
     #[test]
@@ -1829,6 +1849,10 @@ mod tests {
         let _ = std::fs::remove_dir(&path);
     }
 
+    fn folder_spy(opened: &Cell<bool>) -> impl Fn(&Path) + '_ {
+        move |_| assert!(!opened.replace(true), "folder was opened twice")
+    }
+
     #[test]
     fn open_screenshots_folder_with_handlers_calls_open_on_create_success() {
         let created = Cell::new(false);
@@ -1840,9 +1864,7 @@ mod tests {
                 assert!(dir.ends_with("RustShot"));
                 Ok(())
             },
-            |_| {
-                opened.set(true);
-            },
+            folder_spy(&opened),
         );
 
         assert!(created.get());
@@ -1859,9 +1881,7 @@ mod tests {
                 created.set(true);
                 Err("cannot create".to_string())
             },
-            |_| {
-                opened.set(true);
-            },
+            folder_spy(&opened),
         );
 
         assert!(created.get());
@@ -2122,116 +2142,44 @@ mod tests {
     }
 
     #[test]
-    fn run_cli_with_capture_using_settings_uses_settings_format_when_flag_absent() {
-        let args = Args {
-            cli: true,
-            ..test_args()
-        };
-        let settings = settings::Settings {
-            default_format: "bmp".to_string(),
-            ..settings::Settings::default()
-        };
-        let called = Cell::new(false);
-        run_cli_with_capture_using_settings(
-            args,
-            &settings,
-            false,
-            |_output, actual_format, _screen| {
-                called.set(true);
-                assert!(matches!(actual_format, capture::Format::Bmp));
-                Ok(PathBuf::from("shot.bmp"))
-            },
-            |_, _| unreachable!("window capture should not run"),
-        )
-        .unwrap();
-        assert!(called.get());
-    }
-
-    #[test]
-    fn run_cli_with_capture_using_settings_prefers_explicit_cli_format() {
-        let args = Args {
-            cli: true,
-            format: CliFormat::Jpg,
-            ..test_args()
-        };
-        let settings = settings::Settings {
-            default_format: "bmp".to_string(),
-            ..settings::Settings::default()
-        };
-        let called = Cell::new(false);
-        run_cli_with_capture_using_settings(
-            args,
-            &settings,
-            true,
-            |_output, actual_format, _screen| {
-                called.set(true);
-                assert!(matches!(actual_format, capture::Format::Jpg));
-                Ok(PathBuf::from("shot.jpg"))
-            },
-            |_, _| unreachable!("window capture should not run"),
-        )
-        .unwrap();
-        assert!(called.get());
-    }
-
-    #[test]
-    fn run_cli_with_capture_using_settings_prefers_output_extension_when_flag_is_absent() {
-        let args = Args {
-            cli: true,
-            output: Some(PathBuf::from("shot.bmp")),
-            ..test_args()
-        };
-        let settings = settings::Settings {
-            default_format: "jpg".to_string(),
-            ..settings::Settings::default()
-        };
-        let called = Cell::new(false);
-
-        run_cli_with_capture_using_settings(
-            args,
-            &settings,
-            false,
-            |actual_output, actual_format, _screen| {
-                called.set(true);
-                assert_eq!(actual_output, Some(PathBuf::from("shot.bmp")));
-                assert!(matches!(actual_format, capture::Format::Bmp));
-                Ok(PathBuf::from("shot.bmp"))
-            },
-            |_, _| unreachable!("window capture should not run"),
-        )
-        .unwrap();
-
-        assert!(called.get());
-    }
-
-    #[test]
-    fn run_cli_with_capture_using_settings_output_without_extension_uses_settings_format() {
-        let args = Args {
-            cli: true,
-            output: Some(PathBuf::from("shot")),
-            ..test_args()
-        };
-        let settings = settings::Settings {
-            default_format: "jpg".to_string(),
-            ..settings::Settings::default()
-        };
-        let called = Cell::new(false);
-
-        run_cli_with_capture_using_settings(
-            args,
-            &settings,
-            false,
-            |actual_output, actual_format, _screen| {
-                called.set(true);
-                assert_eq!(actual_output, Some(PathBuf::from("shot")));
-                assert!(matches!(actual_format, capture::Format::Jpg));
-                Ok(PathBuf::from("shot"))
-            },
-            |_, _| unreachable!("window capture should not run"),
-        )
-        .unwrap();
-
-        assert!(called.get());
+    fn cli_format_priority_is_explicit_flag_then_output_extension_then_settings() {
+        for (explicit, output, saved, expected) in [
+            (false, None, "bmp", "bmp"),
+            (true, Some("shot.bmp"), "bmp", "jpg"),
+            (false, Some("shot.bmp"), "jpg", "bmp"),
+            (false, Some("shot"), "jpg", "jpg"),
+        ] {
+            let args = Args {
+                cli: true,
+                output: output.map(PathBuf::from),
+                format: if explicit {
+                    CliFormat::Jpg
+                } else {
+                    CliFormat::Png
+                },
+                ..test_args()
+            };
+            let settings = settings::Settings {
+                default_format: saved.into(),
+                ..settings::Settings::default()
+            };
+            let screens = Cell::new(0);
+            let windows = Cell::new(0);
+            run_cli_with_capture_using_settings(
+                args,
+                &settings,
+                explicit,
+                |actual_output, format, _screen| {
+                    screens.set(screens.get() + 1);
+                    assert_eq!(actual_output, output.map(PathBuf::from));
+                    assert_eq!(format.extension(), expected);
+                    Ok(actual_output.unwrap_or_else(|| PathBuf::from("shot.bmp")))
+                },
+                window_spy(&windows),
+            )
+            .unwrap();
+            assert_eq!((screens.get(), windows.get()), (1, 0));
+        }
     }
 
     #[test]
@@ -2242,13 +2190,8 @@ mod tests {
             ..test_args()
         };
 
-        let result = run_cli_with_capture_using_settings(
-            args,
-            &settings::Settings::default(),
-            false,
-            |_, _, _| unreachable!("capture handler should not run"),
-            |_, _| unreachable!("window capture should not run"),
-        );
+        let (result, screens, windows) = run_capture_spies(args, false);
+        assert_eq!((screens, windows), (0, 0));
 
         assert_eq!(
             result,
@@ -2266,6 +2209,7 @@ mod tests {
         };
         let called = Cell::new(false);
 
+        let windows = Cell::new(0);
         run_cli_with_capture_using_settings(
             args,
             &settings::Settings::default(),
@@ -2276,9 +2220,10 @@ mod tests {
                 assert!(matches!(actual_format, capture::Format::Bmp));
                 Ok(PathBuf::from("shot.gif"))
             },
-            |_, _| unreachable!("window capture should not run"),
+            window_spy(&windows),
         )
         .unwrap();
+        assert_eq!(windows.get(), 0);
 
         assert!(called.get());
     }
@@ -2291,6 +2236,7 @@ mod tests {
             ..test_args()
         };
 
+        let windows = Cell::new(0);
         let result = run_cli_with_capture_using_settings(
             args,
             &settings::Settings::default(),
@@ -2299,8 +2245,9 @@ mod tests {
                 assert_eq!(actual_screen, Some(2));
                 Err("capture boom".to_string())
             },
-            |_, _| unreachable!("window capture should not run"),
+            window_spy(&windows),
         );
+        assert_eq!(windows.get(), 0);
 
         assert_eq!(result, Err("capture boom".to_string()));
     }
@@ -2312,7 +2259,7 @@ mod tests {
             ..test_args()
         };
 
-        assert_listing_skips_capture(args);
+        assert_listing_skips_capture(args, false);
     }
 
     #[test]
@@ -2323,7 +2270,7 @@ mod tests {
             ..test_args()
         };
 
-        assert_listing_skips_capture(args);
+        assert_listing_skips_capture(args, false);
     }
 
     #[test]
@@ -2336,17 +2283,7 @@ mod tests {
             window: true,
             ..test_args()
         };
-
-        let result = run_cli_with_capture_using_settings(
-            args,
-            &settings::Settings::default(),
-            true,
-            |_, _, _| unreachable!("capture handler should not run when listing screens"),
-            |_, _| unreachable!("window handler should not run when listing screens"),
-        )
-        .unwrap();
-
-        assert!(result.starts_with("Available screens:"));
+        assert_listing_skips_capture(args, true);
     }
 
     #[test]
@@ -2360,6 +2297,7 @@ mod tests {
         };
         let called = Cell::new(false);
 
+        let screens = Cell::new(0);
         let result = run_cli_with_capture_using_settings(
             args,
             &settings::Settings {
@@ -2367,7 +2305,7 @@ mod tests {
                 ..settings::Settings::default()
             },
             false,
-            |_, _, _| unreachable!("screen capture handler should not run in window mode"),
+            screen_spy(&screens),
             |actual_output, actual_format| {
                 called.set(true);
                 assert_eq!(actual_output, Some(PathBuf::from("window-shot.bmp")));
@@ -2376,6 +2314,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(screens.get(), 0);
 
         assert!(called.get());
         assert_eq!(result, "Screenshot saved to: window-shot.bmp");
@@ -2392,17 +2331,19 @@ mod tests {
             ..test_args()
         };
 
+        let screens = Cell::new(0);
         let result = run_cli_with_capture_using_settings(
             args,
             &settings::Settings::default(),
             true,
-            |_, _, _| unreachable!("screen capture handler should not run in window mode"),
+            screen_spy(&screens),
             |actual_output, actual_format| {
                 assert_eq!(actual_output, Some(PathBuf::from("window-shot.png")));
                 assert!(matches!(actual_format, capture::Format::Jpg));
                 Err("window boom".to_string())
             },
         );
+        assert_eq!(screens.get(), 0);
 
         assert_eq!(result, Err("window boom".to_string()));
     }
@@ -2436,7 +2377,7 @@ mod tests {
         open_screenshots_folder_at_with_handlers(
             &dir,
             |_| Err("mkdir failed".to_string()),
-            |_| open_called.set(true),
+            folder_spy(&open_called),
         );
 
         assert!(!open_called.get());
@@ -2605,16 +2546,13 @@ mod tests {
     }
 
     #[test]
-    fn run_cli_with_capture_list_does_not_call_capture_fn() {
+    fn listing_screens_skips_capture_even_for_an_out_of_range_screen() {
         let args = Args {
             list: true,
+            screen: Some(usize::MAX),
             ..test_args()
         };
-        // The capture fn should never be called when list=true
-        let result = run_cli_with_capture_test(args, |_, _, _| {
-            panic!("capture fn must not be called when listing screens")
-        });
-        assert!(result.is_ok());
+        assert_listing_skips_capture(args, true);
     }
 
     // --- run_selection_with_clipboard additional tests ---
@@ -2874,21 +2812,14 @@ mod tests {
     }
 
     #[test]
-    fn run_cli_with_capture_list_fn_call_count_is_zero() {
-        let count = Cell::new(0u32);
+    fn listing_screens_takes_priority_over_an_explicit_cli_capture() {
         let args = Args {
+            cli: true,
             list: true,
+            output: Some(PathBuf::from("capture.png")),
             ..test_args()
         };
-        let _ = run_cli_with_capture_test(args, |_, _, _| {
-            count.set(count.get() + 1);
-            Ok(PathBuf::from("x.png"))
-        });
-        assert_eq!(
-            count.get(),
-            0,
-            "capture fn must not be called when list=true"
-        );
+        assert_listing_skips_capture(args, true);
     }
 
     #[test]
@@ -3070,30 +3001,22 @@ mod tests {
 
     #[test]
     fn run_selection_with_clipboard_cancelled_does_not_call_clipboard() {
-        let clipboard_called = Cell::new(false);
+        let copied = Cell::new(None);
         let result = run_selection_with_clipboard(
-            || Err("Selection cancelled".to_string()),
-            |_| {
-                clipboard_called.set(true);
-                Ok(())
-            },
+            || Err("Selection cancelled".into()),
+            clipboard_spy(&copied),
         );
-        assert!(result.is_err());
-        assert!(!clipboard_called.get());
+        assert_eq!(result, Err("Selection cancelled".to_string()));
+        assert_eq!(copied.get(), None);
     }
 
     #[test]
     fn run_selection_with_clipboard_select_error_does_not_call_clipboard() {
-        let clipboard_called = Cell::new(false);
-        let result = run_selection_with_clipboard(
-            || Err("some error".to_string()),
-            |_| {
-                clipboard_called.set(true);
-                Ok(())
-            },
-        );
-        assert!(result.is_err());
-        assert!(!clipboard_called.get());
+        let copied = Cell::new(None);
+        let result =
+            run_selection_with_clipboard(|| Err("some error".into()), clipboard_spy(&copied));
+        assert_eq!(result, Err("Selection error: some error".to_string()));
+        assert_eq!(copied.get(), None);
     }
 
     #[test]
@@ -3154,10 +3077,9 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let (result, capture_called, window_called) = run_capture_spies(args);
-        assert!(!capture_called.get(), "capture fn should not be called");
-        assert!(window_called.get(), "window fn should be called");
-        assert!(result.contains("window.png"));
+        let (result, screens, windows) = run_capture_spies(args, true);
+        assert_eq!((screens, windows), (0, 1));
+        assert!(result.unwrap().contains("window.png"));
     }
 
     #[test]
@@ -3166,10 +3088,9 @@ mod tests {
             cli: true,
             ..test_args()
         };
-        let (result, capture_called, window_called) = run_capture_spies(args);
-        assert!(capture_called.get(), "capture fn should be called");
-        assert!(!window_called.get(), "window fn should not be called");
-        assert!(result.contains("screen.png"));
+        let (result, screens, windows) = run_capture_spies(args, true);
+        assert_eq!((screens, windows), (1, 0));
+        assert!(result.unwrap().contains("screen.png"));
     }
 
     #[test]
@@ -3178,11 +3099,11 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| Ok(PathBuf::from("x.png")),
-            |_, _| Err("window not found".to_string()),
-        );
+        let screens = Cell::new(0);
+        let result = run_cli_with_capture(args, screen_spy(&screens), |_, _| {
+            Err("window not found".to_string())
+        });
+        assert_eq!(screens.get(), 0);
         assert_eq!(result.unwrap_err(), "window not found");
     }
 
@@ -3194,16 +3115,14 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| unreachable!("should not call capture"),
-            |output, format| {
-                assert_eq!(output, Some(PathBuf::from("custom_window.png")));
-                assert!(matches!(format, capture::Format::Jpg));
-                Ok(PathBuf::from("custom_window.png"))
-            },
-        )
+        let screens = Cell::new(0);
+        let result = run_cli_with_capture(args, screen_spy(&screens), |output, format| {
+            assert_eq!(output, Some(PathBuf::from("custom_window.png")));
+            assert!(matches!(format, capture::Format::Jpg));
+            Ok(PathBuf::from("custom_window.png"))
+        })
         .unwrap();
+        assert_eq!(screens.get(), 0);
         assert!(result.contains("custom_window.png"));
     }
 
@@ -3284,15 +3203,13 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| unreachable!("should not call capture"),
-            |_output, format| {
-                assert!(matches!(format, capture::Format::Bmp));
-                Ok(PathBuf::from("window.bmp"))
-            },
-        )
+        let screens = Cell::new(0);
+        let result = run_cli_with_capture(args, screen_spy(&screens), |_output, format| {
+            assert!(matches!(format, capture::Format::Bmp));
+            Ok(PathBuf::from("window.bmp"))
+        })
         .unwrap();
+        assert_eq!(screens.get(), 0);
         assert!(result.contains("window.bmp"));
     }
 
@@ -3302,15 +3219,13 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| unreachable!("should not call capture"),
-            |output, _format| {
-                assert!(output.is_none());
-                Ok(PathBuf::from("auto_window.png"))
-            },
-        )
+        let screens = Cell::new(0);
+        let result = run_cli_with_capture(args, screen_spy(&screens), |output, _format| {
+            assert!(output.is_none());
+            Ok(PathBuf::from("auto_window.png"))
+        })
         .unwrap();
+        assert_eq!(screens.get(), 0);
         assert!(result.contains("auto_window.png"));
     }
 
@@ -3323,13 +3238,7 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| unreachable!("should not call capture"),
-            |_, _| unreachable!("should not call window capture"),
-        )
-        .unwrap();
-        assert!(result.starts_with("Available screens:"));
+        assert_listing_skips_capture(args, true);
     }
 
     // --- format_screen_list_output edge cases ---
@@ -3498,15 +3407,13 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| unreachable!("should not call capture"),
-            |_output, format| {
-                assert!(matches!(format, capture::Format::Jpg));
-                Ok(PathBuf::from("window.jpg"))
-            },
-        )
+        let screens = Cell::new(0);
+        let result = run_cli_with_capture(args, screen_spy(&screens), |_output, format| {
+            assert!(matches!(format, capture::Format::Jpg));
+            Ok(PathBuf::from("window.jpg"))
+        })
         .unwrap();
+        assert_eq!(screens.get(), 0);
         assert!(result.contains("window.jpg"));
     }
 
@@ -3516,15 +3423,13 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| unreachable!("should not call capture"),
-            |_output, format| {
-                assert!(matches!(format, capture::Format::Png));
-                Ok(PathBuf::from("window.png"))
-            },
-        )
+        let screens = Cell::new(0);
+        let result = run_cli_with_capture(args, screen_spy(&screens), |_output, format| {
+            assert!(matches!(format, capture::Format::Png));
+            Ok(PathBuf::from("window.png"))
+        })
         .unwrap();
+        assert_eq!(screens.get(), 0);
         assert!(result.contains("window.png"));
     }
 
@@ -3737,9 +3642,7 @@ mod tests {
         let open_called = Cell::new(false);
         open_screenshots_folder_with_handlers(
             |_| Err("permission denied".to_string()),
-            |_| {
-                open_called.set(true);
-            },
+            folder_spy(&open_called),
         );
         assert!(
             !open_called.get(),
@@ -3767,11 +3670,11 @@ mod tests {
             window: true,
             ..test_args()
         };
-        let result = run_cli_with_capture(
-            args,
-            |_, _, _| unreachable!(),
-            |_, _| Err("Active window capture is only supported on Windows".to_string()),
-        );
+        let screens = Cell::new(0);
+        let result = run_cli_with_capture(args, screen_spy(&screens), |_, _| {
+            Err("Active window capture is only supported on Windows".to_string())
+        });
+        assert_eq!(screens.get(), 0);
         assert_eq!(
             result.unwrap_err(),
             "Active window capture is only supported on Windows"
@@ -4397,17 +4300,19 @@ mod tests {
             ..test_args()
         };
         let called = Cell::new(false);
+        let screens = Cell::new(0);
         let result = run_cli_with_capture_using_settings(
             args,
             &settings::Settings::default(),
             true, // format_explicit = true, so unsupported ext check is bypassed
-            |_, _, _| unreachable!("screen capture should not run in window mode"),
+            screen_spy(&screens),
             |_, actual_format| {
                 called.set(true);
                 assert!(matches!(actual_format, capture::Format::Bmp));
                 Ok(PathBuf::from("shot.gif"))
             },
         );
+        assert_eq!(screens.get(), 0);
         assert!(called.get());
         assert!(result.is_ok());
     }
@@ -4419,13 +4324,15 @@ mod tests {
             window: true,
             ..test_args()
         };
+        let screens = Cell::new(0);
         let result = run_cli_with_capture_using_settings(
             args,
             &settings::Settings::default(),
             false,
-            |_, _, _| unreachable!(),
+            screen_spy(&screens),
             |_, _| Err("no foreground window".to_string()),
         );
+        assert_eq!(screens.get(), 0);
         assert_eq!(result, Err("no foreground window".to_string()));
     }
 
@@ -4508,11 +4415,12 @@ mod tests {
             ..test_args()
         };
         let called = Cell::new(false);
+        let screens = Cell::new(0);
         let result = run_cli_with_capture_using_settings(
             args,
             &settings::Settings::default(),
             false, // not explicit — will use output extension
-            |_, _, _| unreachable!("screen capture should not run in window mode"),
+            screen_spy(&screens),
             |_, actual_format| {
                 called.set(true);
                 // output is "capture.jpg" → format_from_output_extension → Jpg
@@ -4520,6 +4428,7 @@ mod tests {
                 Ok(PathBuf::from("capture.jpg"))
             },
         );
+        assert_eq!(screens.get(), 0);
         assert!(called.get());
         assert!(result.is_ok());
     }
@@ -4575,22 +4484,13 @@ mod tests {
     fn sync_autorun_with_handlers_enable_and_disable_are_mutually_exclusive() {
         let enable_count = Cell::new(0u32);
         let disable_count = Cell::new(0u32);
+        let enable = || enable_count.set(enable_count.get() + 1);
+        let disable = || disable_count.set(disable_count.get() + 1);
 
-        sync_autorun_with_handlers(
-            true,
-            || enable_count.set(enable_count.get() + 1),
-            || disable_count.set(disable_count.get() + 1),
-        );
-        assert_eq!(enable_count.get(), 1);
-        assert_eq!(disable_count.get(), 0);
-
-        sync_autorun_with_handlers(
-            false,
-            || enable_count.set(enable_count.get() + 1),
-            || disable_count.set(disable_count.get() + 1),
-        );
-        assert_eq!(enable_count.get(), 1);
-        assert_eq!(disable_count.get(), 1);
+        sync_autorun_with_handlers(true, enable, disable);
+        assert_eq!((enable_count.get(), disable_count.get()), (1, 0));
+        sync_autorun_with_handlers(false, enable, disable);
+        assert_eq!((enable_count.get(), disable_count.get()), (1, 1));
     }
 
     #[test]
@@ -4711,146 +4611,181 @@ mod tests {
         assert!(saved.load(Ordering::SeqCst));
     }
 
+    fn check_window_capture_outcomes() {
+        for (capture_ok, copy_ok, save_ok) in [
+            (false, false, false),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let copied = Cell::new(false);
+            let (sender, saved) = std::sync::mpsc::channel();
+            let handle = handle_window_capture_with(
+                settings::Settings::default(),
+                || {
+                    capture_ok
+                        .then(|| image::RgbaImage::new(2, 2))
+                        .ok_or_else(|| "no window".into())
+                },
+                |image| {
+                    assert_eq!(image.dimensions(), (2, 2));
+                    copied.set(true);
+                    copy_ok
+                        .then_some(())
+                        .ok_or_else(|| "clipboard is locked".into())
+                },
+                move |image, _, _| {
+                    sender.send(image.dimensions()).unwrap();
+                    save_ok
+                        .then(|| PathBuf::from("saved.png"))
+                        .ok_or_else(|| "disk full".into())
+                },
+            );
+            assert_eq!(copied.get(), capture_ok);
+            assert_eq!(handle.is_some(), capture_ok);
+            if let Some(worker) = handle {
+                worker.join().unwrap();
+            }
+            assert_eq!(saved.try_recv().ok(), capture_ok.then_some((2, 2)));
+        }
+    }
+
     #[test]
-    fn test_window_capture_selection_and_recording_child_helpers() {
-        let settings = settings::Settings::default();
+    fn window_capture_only_copies_and_saves_successful_captures() {
+        check_window_capture_outcomes();
+    }
 
-        // 1. handle_window_capture_with: capture error, save Ok, save Err
-        assert!(handle_window_capture_with(
-            settings.clone(),
-            || Err("no window".to_string()),
-            |_| unreachable!("failed captures must not change the clipboard"),
-            |_, _, _| unreachable!(),
-        )
-        .is_none());
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn window_capture_logs_clipboard_errors_and_disk_failures_separately() {
+        if !desktop_test::run_in_session("tty") {
+            return;
+        }
 
-        handle_window_capture_with(
-            settings.clone(),
-            || Ok(image::RgbaImage::new(2, 2)),
-            |_| Ok(()),
-            |_, _, _| Ok(PathBuf::from("saved.png")),
-        )
-        .unwrap()
-        .join()
-        .unwrap();
-
-        handle_window_capture_with(
-            settings,
-            || Ok(image::RgbaImage::new(2, 2)),
-            |_| Ok(()),
-            |_, _, _| Err("disk full".to_string()),
-        )
-        .unwrap()
-        .join()
-        .unwrap();
-
-        // 2. spawn_selection_if_idle_with: running, try_wait Err, get_exe Err, spawn None, spawn Some
-        let mut slot = Some(10u32);
-        spawn_selection_if_idle_with(
-            &mut slot,
-            |_| Ok(None::<u32>),
-            || unreachable!(),
-            |_| unreachable!(),
+        init_logging();
+        check_window_capture_outcomes();
+        log::logger().flush();
+        let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
+        assert!(
+            log.contains("Window clipboard error: clipboard is locked"),
+            "{log}"
         );
-        assert_eq!(slot, Some(10));
-
-        spawn_selection_if_idle_with(
-            &mut slot,
-            |_| Err::<Option<u32>, _>(io::Error::other("wait failed")),
-            || unreachable!(),
-            |_| unreachable!(),
+        assert!(log.contains("Window capture error: disk full"), "{log}");
+        assert!(log.contains("Window capture error: no window"), "{log}");
+        assert_eq!(
+            log.matches("Window screenshot saved to: saved.png").count(),
+            2
         );
+    }
 
-        let mut empty_slot: Option<u32> = None;
-        spawn_selection_if_idle_with(
-            &mut empty_slot,
-            |_| Ok(Some(0u32)),
-            || Err(io::Error::other("no exe")),
-            |_| unreachable!(),
-        );
-        assert!(empty_slot.is_none());
+    #[test]
+    fn selection_only_spawns_when_the_slot_is_idle_and_the_executable_resolves() {
+        for case in 0..6 {
+            let mut slot = matches!(case, 0 | 1 | 5).then_some(10u32);
+            let checked = Cell::new(false);
+            let resolved = Cell::new(false);
+            let spawned = Cell::new(false);
+            spawn_selection_if_idle_with(
+                &mut slot,
+                |child| {
+                    checked.set(true);
+                    assert_eq!(*child, 10);
+                    match case {
+                        0 => Ok(None),
+                        1 => Err(io::Error::other("wait failed")),
+                        _ => Ok(Some(0u32)),
+                    }
+                },
+                || {
+                    resolved.set(true);
+                    if case == 2 {
+                        Err(io::Error::other("no exe"))
+                    } else {
+                        Ok(PathBuf::from("rustshot"))
+                    }
+                },
+                |exe| {
+                    spawned.set(true);
+                    assert_eq!(exe, Path::new("rustshot"));
+                    (case != 3).then_some(42)
+                },
+            );
+            assert_eq!(checked.get(), matches!(case, 0 | 1 | 5));
+            assert_eq!(resolved.get(), case >= 2);
+            assert_eq!(spawned.get(), case >= 3);
+            assert_eq!(
+                slot,
+                match case {
+                    0 | 1 => Some(10),
+                    2 | 3 => None,
+                    _ => Some(42),
+                }
+            );
+        }
+    }
 
-        spawn_selection_if_idle_with(
-            &mut empty_slot,
-            |_| Ok(Some(0u32)),
-            || Ok(PathBuf::from("rustshot")),
-            |_| None,
-        );
-        assert!(empty_slot.is_none());
-
-        spawn_selection_if_idle_with(
-            &mut empty_slot,
-            |_| Ok(Some(0u32)),
-            || Ok(PathBuf::from("rustshot")),
-            |_| Some(42),
-        );
-        assert_eq!(empty_slot, Some(42));
-
-        // 3. toggle_recording_child_with: stop Ok, stop Err, try_wait Err, get_exe Err, spawn Err, spawn Ok
-        let mut rec_slot = Some(7u32);
-        toggle_recording_child_with(
-            &mut rec_slot,
-            |_| Ok(None::<u32>),
-            |_| Ok(()),
-            || unreachable!(),
-            |_| unreachable!(),
-        )
-        .unwrap()
-        .join()
-        .unwrap();
-        assert!(rec_slot.is_none());
-
-        let mut rec_slot2 = Some(8u32);
-        toggle_recording_child_with(
-            &mut rec_slot2,
-            |_| Ok(None::<u32>),
-            |_| Err("stop failed".to_string()),
-            || unreachable!(),
-            |_| unreachable!(),
-        )
-        .unwrap()
-        .join()
-        .unwrap();
-
-        let mut rec_slot3 = Some(9u32);
-        assert!(toggle_recording_child_with(
-            &mut rec_slot3,
-            |_| Err::<Option<u32>, _>(io::Error::other("wait err")),
-            |_| Ok(()),
-            || unreachable!(),
-            |_| unreachable!(),
-        )
-        .is_none());
-
-        let mut rec_idle: Option<u32> = None;
-        assert!(toggle_recording_child_with(
-            &mut rec_idle,
-            |_| Ok(Some(0u32)),
-            |_| Ok(()),
-            || Err(io::Error::other("no exe")),
-            |_| unreachable!(),
-        )
-        .is_none());
-
-        assert!(toggle_recording_child_with(
-            &mut rec_idle,
-            |_| Ok(Some(0u32)),
-            |_| Ok(()),
-            || Ok(PathBuf::from("rustshot")),
-            |_| Err(io::Error::other("spawn err")),
-        )
-        .is_none());
-        assert!(rec_idle.is_none());
-
-        assert!(toggle_recording_child_with(
-            &mut rec_idle,
-            |_| Ok(Some(0u32)),
-            |_| Ok(()),
-            || Ok(PathBuf::from("rustshot")),
-            |_| Ok(99),
-        )
-        .is_none());
-        assert_eq!(rec_idle, Some(99));
+    #[test]
+    fn recording_toggle_stops_the_running_child_or_launches_a_replacement() {
+        for case in 0..7 {
+            let mut slot = matches!(case, 0 | 1 | 2 | 6).then_some(9u32);
+            let checked = Cell::new(false);
+            let resolved = Cell::new(false);
+            let spawned = Cell::new(false);
+            let (sender, stopped) = std::sync::mpsc::channel();
+            let handle = toggle_recording_child_with(
+                &mut slot,
+                |child| {
+                    checked.set(true);
+                    assert_eq!(*child, 9);
+                    match case {
+                        0 | 1 => Ok(None),
+                        2 => Err(io::Error::other("wait failed")),
+                        _ => Ok(Some(0u32)),
+                    }
+                },
+                move |running| {
+                    sender.send(running).unwrap();
+                    if case == 0 {
+                        Ok(())
+                    } else {
+                        Err("stop failed".into())
+                    }
+                },
+                || {
+                    resolved.set(true);
+                    if case == 3 {
+                        Err(io::Error::other("no exe"))
+                    } else {
+                        Ok(PathBuf::from("rustshot"))
+                    }
+                },
+                |exe| {
+                    spawned.set(true);
+                    assert_eq!(exe, Path::new("rustshot"));
+                    if case == 4 {
+                        Err(io::Error::other("spawn failed"))
+                    } else {
+                        Ok(99)
+                    }
+                },
+            );
+            assert_eq!(checked.get(), matches!(case, 0 | 1 | 2 | 6));
+            assert_eq!(resolved.get(), case >= 3);
+            assert_eq!(spawned.get(), case >= 4);
+            assert_eq!(handle.is_some(), case <= 1);
+            if let Some(worker) = handle {
+                worker.join().unwrap();
+            }
+            assert_eq!(stopped.try_recv().ok(), (case <= 1).then_some(9));
+            assert_eq!(
+                slot,
+                match case {
+                    2 => Some(9),
+                    5 | 6 => Some(99),
+                    _ => None,
+                }
+            );
+        }
     }
 
     #[test]
@@ -4940,103 +4875,6 @@ mod tests {
             let res =
                 register_hotkey_with(|_| if ok { Ok(()) } else { Err("dup") }, hk, "PrintScreen");
             assert_eq!(res.is_ok(), ok);
-        }
-
-        for case in 0..3 {
-            let handle = handle_window_capture_with(
-                valid_settings.clone(),
-                || {
-                    if case == 0 {
-                        Err("no window".to_string())
-                    } else {
-                        Ok(image::RgbaImage::new(2, 2))
-                    }
-                },
-                |_| Ok(()),
-                move |_, _, _| {
-                    if case == 1 {
-                        Ok(PathBuf::from("saved.png"))
-                    } else {
-                        Err("disk full".to_string())
-                    }
-                },
-            );
-            if let Some(h) = handle {
-                h.join().unwrap();
-            }
-        }
-
-        for case in 0..4 {
-            let mut slot = if case == 0 { None } else { Some(1u32) };
-            let _ = owned_child_is_running_with(&mut slot, |_| match case {
-                1 => Err(io::Error::other("wait err")),
-                2 => Ok(None),
-                _ => Ok(Some(0u32)),
-            });
-        }
-
-        for case in 0..6 {
-            let mut slot = if matches!(case, 0 | 1 | 5) {
-                Some(1u32)
-            } else {
-                None
-            };
-            spawn_selection_if_idle_with(
-                &mut slot,
-                |_| match case {
-                    0 => Ok(None),
-                    1 => Err(io::Error::other("wait err")),
-                    _ => Ok(Some(0u32)),
-                },
-                || {
-                    if case == 2 {
-                        Err(io::Error::other("no exe"))
-                    } else {
-                        Ok(PathBuf::from("rustshot"))
-                    }
-                },
-                |_| if case == 3 { None } else { Some(2u32) },
-            );
-        }
-
-        for case in 0..7 {
-            let mut slot = if matches!(case, 0 | 1 | 2 | 6) {
-                Some(1u32)
-            } else {
-                None
-            };
-            let handle = toggle_recording_child_with(
-                &mut slot,
-                |_| match case {
-                    0 | 1 => Ok(None),
-                    2 => Err(io::Error::other("wait err")),
-                    _ => Ok(Some(0u32)),
-                },
-                move |_| {
-                    if case == 0 {
-                        Ok(())
-                    } else {
-                        Err("stop err".to_string())
-                    }
-                },
-                || {
-                    if case == 3 {
-                        Err(io::Error::other("no exe"))
-                    } else {
-                        Ok(PathBuf::from("rustshot"))
-                    }
-                },
-                |_| {
-                    if case == 4 {
-                        Err(io::Error::other("spawn err"))
-                    } else {
-                        Ok(2u32)
-                    }
-                },
-            );
-            if let Some(h) = handle {
-                h.join().unwrap();
-            }
         }
 
         for enabled in [true, false] {
