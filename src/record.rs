@@ -620,6 +620,8 @@ fn record_loop(
 /// compatible memory DC, and `HBITMAP` across all frames of a recording session.
 #[cfg(windows)]
 struct GdiRegionCapturer {
+    #[cfg(test)]
+    release_results: Option<mpsc::Sender<[bool; 4]>>,
     hdc_monitor: windows::Win32::Graphics::Gdi::HDC,
     hdc_mem: windows::Win32::Graphics::Gdi::HDC,
     hbm: windows::Win32::Graphics::Gdi::HBITMAP,
@@ -670,6 +672,8 @@ impl GdiRegionCapturer {
             let _ = PatBlt(hdc_mem, 0, 0, bitmap_w as i32, bitmap_h as i32, BLACKNESS);
         }
         Ok(Self {
+            #[cfg(test)]
+            release_results: None,
             hdc_monitor,
             hdc_mem,
             hbm,
@@ -789,10 +793,21 @@ impl Drop for GdiRegionCapturer {
     fn drop(&mut self) {
         use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
         unsafe {
-            SelectObject(self.hdc_mem, self.old_obj);
-            let _ = DeleteObject(self.hbm.into());
-            let _ = DeleteDC(self.hdc_mem);
-            let _ = DeleteDC(self.hdc_monitor);
+            let _previous = SelectObject(self.hdc_mem, self.old_obj);
+            let _bitmap = DeleteObject(self.hbm.into());
+            let _memory = DeleteDC(self.hdc_mem);
+            let _monitor = DeleteDC(self.hdc_monitor);
+
+            // Report the native results without panicking in the destructor.
+            #[cfg(test)]
+            if let Some(results) = &self.release_results {
+                let _ = results.send([
+                    _previous == self.hbm.into(),
+                    _bitmap.as_bool(),
+                    _memory.as_bool(),
+                    _monitor.as_bool(),
+                ]);
+            }
         }
     }
 }
@@ -4074,6 +4089,89 @@ mod tests {
         let mut fast_out = vec![0u8; 16];
         rgba_region_to_bgra_bottom_up_into(&full_rgba, 2, 2, &mut fast_out, 2, 2);
         assert_eq!(fast_out, rgba_to_bgra_bottom_up(&full_rgba, 2, 2));
+    }
+
+    /// Re-run the current test alone in a child process and assert it passed.
+    /// Returns `true` in the parent, `false` in the child that does the work.
+    #[cfg(windows)]
+    fn rerun_in_child_process(marker: &str) -> bool {
+        if std::env::var_os(marker).is_some() {
+            return false;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(marker, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        true
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_guards_release_com_and_media_foundation() {
+        use windows::Win32::Media::MediaFoundation::{MFAllocateWorkQueue, MFUnlockWorkQueue};
+        use windows::Win32::System::Com::CoGetContextToken;
+
+        // MFStartup is process-wide. Other recording tests may hold it open.
+        if rerun_in_child_process("RUSTSHOT_GUARD_TEST_CHILD") {
+            return;
+        }
+
+        // SAFETY: Both guards live on this fresh thread. Release the work queue
+        // before shutting down Media Foundation, then uninitialize COM last.
+        unsafe {
+            let co = CoGuard::init().unwrap();
+            assert!(CoGetContextToken().is_ok());
+            let mf = MfGuard::startup().unwrap();
+            let queue = MFAllocateWorkQueue().unwrap();
+            MFUnlockWorkQueue(queue).unwrap();
+            drop(mf);
+            assert!(MFAllocateWorkQueue().is_err());
+            drop(co);
+            assert!(CoGetContextToken().is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gdi_region_capturer_drop_releases_gdi_handles() {
+        use windows::Win32::Graphics::Gdi::{GetObjectType, HGDIOBJ};
+
+        // A Windows test host always has a display. Fail rather than skip the check.
+        let screens = screenshots::Screen::all().unwrap();
+        let screen = screens
+            .first()
+            .expect("Windows reports at least one screen");
+
+        // SAFETY: The capturer owns the bitmap and both DCs while queried.
+        unsafe {
+            let mut capturer = GdiRegionCapturer::new(
+                screen.display_info.raw_handle.0 as isize,
+                test_region(0, 0, 64, 64),
+            )
+            .unwrap();
+            // Same use as the lifecycle test: a capture before the release. Its
+            // result is not under test; the lifecycle test tolerates BitBlt errors.
+            let mut dst = vec![0u8; 64 * 64 * 4];
+            let _ = capturer.capture_into(&mut dst, 64, 64, &mut Vec::new());
+            let handles = [capturer.hbm.0, capturer.hdc_mem.0, capturer.hdc_monitor.0];
+            for handle in handles {
+                assert_ne!(GetObjectType(HGDIOBJ(handle)), 0);
+            }
+            // Check the release calls themselves. Querying stale handle values
+            // after drop cannot tell us whether each deletion succeeded.
+            let (tx, rx) = mpsc::channel();
+            capturer.release_results = Some(tx);
+            drop(capturer);
+            let [restored, bitmap, memory, monitor] =
+                rx.try_recv().expect("Drop must report GDI cleanup");
+            assert!(restored, "SelectObject did not deselect the capture bitmap");
+            assert!(bitmap, "DeleteObject failed for the capture bitmap");
+            assert!(memory, "DeleteDC failed for the memory DC");
+            assert!(monitor, "DeleteDC failed for the monitor DC");
+        }
     }
 
     #[cfg(windows)]
