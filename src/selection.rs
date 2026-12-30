@@ -4448,6 +4448,57 @@ mod tests {
         assert_eq!(local_region.physical_height, 300);
     }
 
+    fn stacked_physical_layouts() -> Vec<PhysicalScreenLayout> {
+        vec![
+            physical_layout((0, 0, 1920, 1080), (0, 0, 1920, 1080)),
+            physical_layout((0, 1080, 1920, 1080), (0, 1080, 1920, 1080)),
+        ]
+    }
+
+    #[test]
+    fn resolve_recording_selection_rejects_regions_crossing_stacked_monitors() {
+        let error = resolve_recording_selection(
+            &stacked_physical_layouts(),
+            test_region(100, 1000, 400, 300),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("single monitor"));
+    }
+
+    #[test]
+    fn resolve_recording_selection_subtracts_lower_monitor_vertical_offset() {
+        let (screen_index, local_region) = resolve_recording_selection(
+            &stacked_physical_layouts(),
+            test_region(100, 1200, 400, 300),
+        )
+        .expect("region should resolve inside the lower monitor");
+
+        assert_eq!(screen_index, 1);
+        assert_eq!(local_region.physical_x, 100);
+        assert_eq!(local_region.physical_y, 120);
+    }
+
+    #[test]
+    fn set_overlay_pixel_skips_columns_beyond_narrow_buffer() {
+        let mut buffer = vec![0u32; 8];
+
+        set_overlay_pixel(&mut buffer, 2, 8, 4, 2, 0, 0xFF);
+
+        assert_eq!(buffer, vec![0u32; 8]);
+    }
+
+    #[test]
+    fn set_overlay_pixel_skips_rows_past_buffer_end() {
+        let mut buffer = vec![0u32; 4];
+
+        set_overlay_pixel(&mut buffer, 2, 10, 2, 0, 2, 0xFF);
+        assert_eq!(buffer, vec![0u32; 4]);
+
+        set_overlay_pixel(&mut buffer, 2, 10, 2, 1, 1, 0xFF);
+        assert_eq!(buffer, vec![0, 0, 0, 0xFF]);
+    }
+
     // --- logical_end / physical_end tests ---
 
     #[test]
