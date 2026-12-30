@@ -1,0 +1,314 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTC_WRAPPER: ""
+
+jobs:
+  lean:
+    name: Lean algorithm checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v3
+        with:
+          install: false
+      - name: Check Lean models and proofs
+        run: python3 ci/check_lean.py
+
+  rag-knowledge:
+    name: RAG knowledge base
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Test knowledge validator
+        run: python -B -m unittest wiki.test_lint
+      - name: Validate indexed knowledge
+        run: python -B wiki/lint.py
+
+  typos:
+    name: Spell check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: typos-cli
+      - run: typos
+
+  duplication:
+    name: Code duplication
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Lint duplication detector
+        run: cargo clippy --manifest-path tools/check_duplicates/Cargo.toml --all-targets -- -D warnings
+      - name: Test duplication detector
+        run: cargo test --manifest-path tools/check_duplicates/Cargo.toml
+      - name: Check src/ for duplicates
+        run: cargo run --manifest-path tools/check_duplicates/Cargo.toml -- src
+
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path tools/check_duplicates/Cargo.toml --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+
+  audit:
+    name: Security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
+  machete:
+    name: Unused dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: bnjbvr/cargo-machete@main
+
+  docs:
+    name: Docs
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Build documentation
+        run: cargo doc --no-deps --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  bench-compile:
+    name: Bench compile
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Compile benchmarks
+        run: cargo bench --no-run
+
+  mutants:
+    name: Mutation testing
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/mutations.yml
+
+  check-macos:
+    name: Check (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - run: cargo check --all-targets
+
+  test-windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Install FFmpeg for recording verification
+        run: choco install ffmpeg --yes --no-progress
+      - run: ffprobe -version
+      - run: cargo test
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Install LLVM coverage tools
+        run: rustup component add llvm-tools-preview --toolchain 1.100.1
+      - name: Measure native Windows line coverage
+        run: cargo llvm-cov --cobertura --output-path windows-coverage.xml
+      - name: Print Windows coverage summary
+        run: cargo llvm-cov report
+      - name: Upload Windows coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-line-coverage
+          path: windows-coverage.xml
+          if-no-files-found: warn
+
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install X11 and GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-x11-0 \
+            libglib2.0-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            libatk1.0-dev \
+            libgdk-pixbuf-2.0-dev \
+            libcairo2-dev \
+            libpango1.0-dev \
+            libayatana-appindicator3-dev \
+            libxkbcommon-x11-dev \
+            dbus \
+            xauth \
+            xvfb
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo test
+      - run: cargo test -p screenshots --lib
+
+      - name: Install tarpaulin
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-tarpaulin
+
+      - name: Generate coverage
+        # Preserve the measured baseline and raise the floor as coverage improves.
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" cargo tarpaulin --engine llvm --out xml --skip-clean --fail-under 90
+
+      - name: Upload line coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-line-coverage
+          path: cobertura.xml
+          if-no-files-found: warn
+
+  python:
+    name: Python (ruff & mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install Python linters
+        run: python -m pip install --no-cache-dir ruff mypy
+      - name: Run ruff
+        run: ruff check .
+      - name: Run mypy
+        run: mypy .
+
+  shell:
+    name: Shell (shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run shellcheck
+        run: shellcheck -S warning ci/*.sh tests/*.sh
+
+  dockerfile:
+    name: Dockerfile (hadolint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile.ci
+
+  yaml-and-actions:
+    name: YAML & Actions (yamllint & actionlint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install yamllint
+        run: python -m pip install --no-cache-dir yamllint
+      - name: Run yamllint
+        run: yamllint .github/workflows/ .gitlab-ci.yml .yamllint.yml .hadolint.yaml .pre-commit-config.yaml
+      - name: Verify the merge check covers every job
+        run: python -B ci/test_merge_gate.py
+      - name: Install actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Run actionlint
+        run: actionlint
+
+  all-checks-passed:
+    name: All checks passed
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    needs:
+      - lean
+      - rag-knowledge
+      - typos
+      - duplication
+      - fmt
+      - clippy
+      - audit
+      - machete
+      - docs
+      - bench-compile
+      - mutants
+      - check-macos
+      - test-windows
+      - test-linux
+      - python
+      - shell
+      - dockerfile
+      - yaml-and-actions
+    steps:
+      - name: Reject failed, skipped or cancelled jobs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key) = \(.value.result)"' <<< "$RESULTS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$RESULTS"

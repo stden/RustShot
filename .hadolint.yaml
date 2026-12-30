@@ -1,0 +1,5 @@
+ignored:
+  # CI convenience image intentionally installs unpinned Debian dev packages.
+  - DL3008
+  # Separate RUN layers improve Docker layer caching during local rebuilds.
+  - DL3059
