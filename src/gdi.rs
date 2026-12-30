@@ -55,3 +55,57 @@ pub(crate) unsafe fn capture_bitmap_or_cleanup(
     }
     Ok(bitmap)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteObject};
+
+    fn two_memory_dcs() -> (HDC, HDC) {
+        // SAFETY: CreateCompatibleDC(None) creates a memory DC compatible with the screen.
+        unsafe {
+            let monitor = CreateCompatibleDC(None);
+            let memory = CreateCompatibleDC(None);
+            assert!(!monitor.is_invalid());
+            assert!(!memory.is_invalid());
+            (monitor, memory)
+        }
+    }
+
+    #[test]
+    fn monitor_info_rejects_null_handle() {
+        // SAFETY: 0 is an invalid HMONITOR; GetMonitorInfoW safely returns FALSE.
+        let err = unsafe { monitor_info(0) }.unwrap_err();
+        assert!(err.contains("GetMonitorInfoW failed"), "{err}");
+    }
+
+    #[test]
+    fn monitor_dc_rejects_empty_device_name() {
+        // SAFETY: Zeroed MONITORINFOEXW has a NUL-terminated empty szDevice.
+        let info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+        let err = unsafe { monitor_dc(&info) }.unwrap_err();
+        assert_eq!(err, "CreateDCW for monitor failed");
+    }
+
+    #[test]
+    fn capture_bitmap_or_cleanup_fails_and_releases_dcs_on_invalid_dimensions() {
+        let (monitor, memory) = two_memory_dcs();
+        // SAFETY: Negative dimensions fail CreateCompatibleBitmap; helper deletes both DCs.
+        let err = unsafe { capture_bitmap_or_cleanup(monitor, memory, -1, -1) }.unwrap_err();
+        assert_eq!(err, "CreateCompatibleBitmap failed");
+    }
+
+    #[test]
+    fn capture_bitmap_or_cleanup_creates_bitmap_for_valid_dimensions() {
+        let (monitor, memory) = two_memory_dcs();
+        // SAFETY: Valid DCs and 1x1 dimensions succeed; all owned GDI handles are deleted below.
+        unsafe {
+            let bitmap = capture_bitmap_or_cleanup(monitor, memory, 1, 1).unwrap();
+            assert!(!bitmap.is_invalid());
+            assert!(DeleteObject(bitmap.into()).as_bool());
+            assert!(DeleteDC(memory).as_bool());
+            assert!(DeleteDC(monitor).as_bool());
+        }
+    }
+}

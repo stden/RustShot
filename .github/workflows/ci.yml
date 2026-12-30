@@ -10,6 +10,16 @@ env:
   RUSTC_WRAPPER: ""
 
 jobs:
+  lean:
+    name: Lean algorithm checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v3
+        with:
+          install: false
+      - run: python3 ci/check_lean.py
+
   rag-knowledge:
     name: RAG knowledge base
     runs-on: ubuntu-latest

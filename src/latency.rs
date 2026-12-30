@@ -70,22 +70,25 @@ pub struct Percentiles {
 
 /// Summarize durations without modifying their input order.
 pub fn summarize(samples: &[Duration]) -> Option<Percentiles> {
-    if samples.is_empty() {
-        return None;
-    }
-    // Partition twice in linear time. The median is in the lower partition
-    // (including p95 for a singleton), and the maximum is in the upper one.
+    summarize_in_place(&mut samples.to_vec())
+}
+
+// Two linear selections suffice. Only the upper partition can exceed p95.
+fn summarize_in_place(samples: &mut [Duration]) -> Option<Percentiles> {
     let count = samples.len();
-    let mut values = samples.to_vec();
-    let rank95 = count - count / 20 - 1;
-    let (_, &mut p95, above) = values.select_nth_unstable(rank95);
-    let worst = above.iter().copied().max().unwrap_or(p95);
-    let (_, &mut p50, _) = values[..=rank95].select_nth_unstable((count - 1) / 2);
+    let last = count.checked_sub(1)?;
+    let (lower, pivot, upper) = samples.select_nth_unstable(last - count / 20);
+    let p95 = *pivot;
+    let p50 = if lower.is_empty() {
+        p95
+    } else {
+        *lower.select_nth_unstable(last / 2).1
+    };
     Some(Percentiles {
         count,
         p50,
         p95,
-        worst,
+        worst: upper.iter().copied().max().unwrap_or(p95),
     })
 }
 
@@ -198,6 +201,24 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn partitioned_percentiles_match_sorted_reference() {
+        for n in 1..=512 {
+            let mut data: Vec<_> = (0..n)
+                .map(|i| Duration::from_nanos(((n - i) * 37 % 83) as u64))
+                .collect();
+            let mut sorted = data.clone();
+            sorted.sort_unstable();
+            let expected = Percentiles {
+                count: n,
+                p50: sorted[n.div_ceil(2) - 1],
+                p95: sorted[(95 * n).div_ceil(100) - 1],
+                worst: sorted[n - 1],
+            };
+            assert_eq!(summarize_in_place(&mut data), Some(expected));
+        }
+    }
+
+    #[test]
     fn percentiles_use_nearest_rank_without_reordering_samples() {
         let samples: Vec<_> = (1..=20).rev().map(Duration::from_millis).collect();
         let original = samples.clone();
@@ -222,6 +243,16 @@ mod tests {
             assert_eq!(actual.p50, sorted[n.div_ceil(2) - 1]);
             assert_eq!(actual.p95, sorted[(95 * n).div_ceil(100) - 1]);
             assert_eq!(actual.worst, sorted[n - 1]);
+        }
+    }
+
+    #[test]
+    fn p95_rounds_up_the_rank_across_sample_counts() {
+        for (count, rank) in [(19, 19), (20, 19), (21, 20), (39, 38), (40, 38)] {
+            let samples: Vec<_> = (1..=count).rev().map(Duration::from_micros).collect();
+            let summary = summarize(&samples).unwrap();
+            assert_eq!(summary.p95, Duration::from_micros(rank), "n={count}");
+            assert_eq!(summary.worst, Duration::from_micros(count));
         }
     }
 

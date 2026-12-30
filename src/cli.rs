@@ -202,6 +202,30 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[test]
+    fn mode_priority_holds_for_every_flag_combination() {
+        // The two high bits encode selection modes. Each low bit requests CLI.
+        for flags in 0..=u8::MAX {
+            let request = AppModeRequest {
+                select_record: flags & 128 != 0,
+                select: flags & 64 != 0,
+                cli: flags & 32 != 0,
+                list: flags & 16 != 0,
+                window: flags & 8 != 0,
+                has_output: flags & 4 != 0,
+                has_screen: flags & 2 != 0,
+                format_explicit: flags & 1 != 0,
+            };
+            let expected = match flags {
+                0 => AppMode::Tray,
+                1..=63 => AppMode::Cli,
+                64..=127 => AppMode::Selection,
+                128.. => AppMode::SelectRecord,
+            };
+            assert_eq!(decide_app_mode(request), expected, "flags={flags:08b}");
+        }
+    }
+
     // =========================================================================
     // child_process_is_running
     // =========================================================================

@@ -256,7 +256,7 @@ initialization and event servicing.
 ```bash
 rtk proxy mise run check       # Verify compilation
 rtk proxy mise run test        # Run Rust tests, including the patched screenshot library
-rtk proxy mise run test:lean   # Check formal/*.lean with a local Lean 4 installation
+rtk proxy mise run test:lean   # Check formal/ and lean/ with the pinned Lean toolchain
 rtk proxy mise run fmt         # Format Rust code
 rtk proxy mise run lint        # Lint all targets
 rtk proxy mise run bench       # Measure performance

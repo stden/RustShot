@@ -172,7 +172,40 @@ def fallback (slots : Array Slot) (axis : Slot → Axis × Option Int) (b : Axis
       after := closer after gap (origin - b.pixels - scaled gap b.pixels b.span)
   return (before <|> after).map Prod.snd
 
-private def resolve (slots : Array Slot) (reference : Option Slot) (s : Slot) : Slot :=
+/-- Only resolved coordinates contribute endpoints. The two extrema may
+come from different monitors. They decide whether a search can succeed,
+without changing which candidate wins the ordered scan. -/
+abbrev Bounds := Option (Int × Int)
+
+def extend (a : Axis) : Bounds → Bounds
+  | none => some (a.stop, a.start)
+  | some (lo, hi) => some (min lo a.stop, max hi a.start)
+
+def possible (target : Axis) : Bounds → Bool
+  | none => false
+  | some (lo, hi) => lo ≤ target.start || target.stop ≤ hi
+
+theorem extend_possible (a b : Axis) (bounds : Bounds) :
+    possible b (extend a bounds) ↔
+      a.stop ≤ b.start ∨ b.stop ≤ a.start ∨ possible b bounds := by
+  cases bounds with
+  | none => simp [extend, possible]
+  | some p =>
+    rcases p with ⟨lo, hi⟩
+    simp only [extend, possible, Bool.or_eq_true, decide_eq_true_eq]
+    omega
+
+theorem possible_exact (known : List Axis) (b : Axis) :
+    possible b (known.foldr extend none) ↔
+      ∃ a ∈ known, a.stop ≤ b.start ∨ b.stop ≤ a.start := by
+  induction known with
+  | nil => simp [possible]
+  | cons a rest ih =>
+    rw [List.foldr_cons, extend_possible, ih]
+    simp [or_assoc]
+
+private def resolve (slots : Array Slot) (reference : Option Slot) (s : Slot)
+    (xs ys : Bounds) : Slot :=
   let b := s.monitor
   match reference with
   | some ref =>
@@ -182,13 +215,14 @@ private def resolve (slots : Array Slot) (reference : Option Slot) (s : Slot) : 
       y := s.y <|> ref.y.bind (inferAxis a.y b.y a.x b.x) }
   | none =>
     { s with
-      x := s.x <|> fallback slots (fun t => (t.monitor.x, t.x)) b.x
-      y := s.y <|> fallback slots (fun t => (t.monitor.y, t.y)) b.y }
+      x := s.x <|> (if possible b.x xs then fallback slots (fun t => (t.monitor.x, t.x)) b.x else none)
+      y := s.y <|> (if possible b.y ys then fallback slots (fun t => (t.monitor.y, t.y)) b.y else none) }
 
 /-- Anchor the primary at zero, process resolved monitors in FIFO order,
 and use a fallback sweep when the queue drains. At most n dequeues and
-2n coordinate discoveries bound the loop. Direct propagation costs O(n²).
-A conservative upper bound with repeated fallback is O(n³) time, O(n) space. -/
+2n coordinate discoveries bound the loop. Each sweep rebuilds its bounds
+in O(n), then maintains them as each axis resolves. Only successful fallback
+queries scan n slots, at most once per coordinate. O(n²) time, O(n) space. -/
 def layout (monitors : Array Monitor) : Option (List Rect) := do
   guard (!monitors.isEmpty)
   let anchor := (monitors.findIdx? (·.primary)).getD 0
@@ -201,10 +235,18 @@ def layout (monitors : Array Monitor) : Option (List Rect) := do
     let reference := queue[head]?.bind (fun i => slots[i]?)
     if reference.isSome then head := head + 1
     let mut progress := false
+    let mut xs : Bounds := none
+    let mut ys : Bounds := none
+    if reference.isNone then
+      for s in slots do
+        if s.x.isSome then xs := extend s.monitor.x xs
+        if s.y.isSome then ys := extend s.monitor.y ys
     for i in [:slots.size] do
       let s := slots[i]!
       if s.x.isSome && s.y.isSome then continue
-      let t := resolve slots reference s
+      let t := resolve slots reference s xs ys
+      if s.x.isNone && t.x.isSome then xs := extend s.monitor.x xs
+      if s.y.isNone && t.y.isSome then ys := extend s.monitor.y ys
       if t.x != s.x || t.y != s.y then progress := true
       if t.x.isSome && t.y.isSome then queue := queue.push i
       slots := slots.set! i t
@@ -221,6 +263,23 @@ def overlayOrigins (monitors : Array Monitor) (x11Scale : Option (Nat × Nat)) :
   | some (num, den) =>
     return monitors.toList.map fun m => (scaled m.x.start num den, scaled m.y.start num den)
   | none => return (← layout monitors).map fun r => (r.x, r.y)
+
+/-- Successful captures carry their original index and optional native origin.
+Failed captures still contribute estimated dimensions to the layout. Use a
+native origin whenever available, skipping reconstruction if all are known.
+The result pairs the kept indices with an index into that shorter list. -/
+def collectCaptures (monitors : Array Monitor) (kept : List (Nat × Option Point))
+    (x11Scale : Option (Nat × Nat)) (cursor : Option Point) : Option (List Nat × Nat) := do
+  guard (!kept.isEmpty)
+  let origins ← if kept.any (fun (_, origin) => origin.isNone)
+    then (overlayOrigins monitors x11Scale).map List.toArray else some #[]
+  let screens ← kept.mapM fun (i, native) => do
+    let m ← monitors[i]?
+    let (x, y) ← native <|> origins[i]?
+    let physical : Rect := ⟨x, y, m.x.pixels, m.y.pixels⟩
+    let logical : Rect := ⟨m.x.start, m.y.start, m.x.span, m.y.span⟩
+    return (physical, logical, m.primary)
+  return (kept.map Prod.fst, ← preferredCapture screens cursor)
 
 /-- Translate all origins into a common zero-based image in O(n) time.
 The outer rectangle retains the original origin and checked dimensions. -/
@@ -267,6 +326,10 @@ private def gapped : Array Monitor :=
   #[⟨⟨0, 1920, 1920⟩, ⟨0, 1080, 1080⟩, true⟩, ⟨⟨1921, 1280, 1280⟩, ⟨43, 1024, 1024⟩, false⟩]
 #guard overlayOrigins gapped none == none
 #guard overlayOrigins gapped (some (1, 1)) == some [(0, 0), (1921, 43)]
+#guard collectCaptures gapped [] none none == none
+#guard collectCaptures gapped [(1, some (2200, 50))] none none == some ([1], 0)
+#guard collectCaptures gapped [(0, none), (1, some (4000, 50))] (some (1, 1))
+  (some (4100, 100)) == some ([0, 1], 1)
 
 /-! ## Pointer state
 Each input event accesses at most two monitors and issues at most two redraws.
@@ -356,14 +419,87 @@ def Frame.bands (f : Frame) : List Rect :=
     [band (l-1) (t-1) (r+2) (t+2), band (l-1) (d-1) (r+2) (d+2),
      band (l-1) (t-1) (l+2) (d+2), band (r-1) (t-1) (r+2) (d+2)].filterMap id
 
-/-- Incremental presentation covers both erasure and drawing. The Windows
-backend uses one full blit to avoid exposing partially erased crosshairs. -/
+def Rect.merge (a b : Rect) : Rect :=
+  let x := min a.x b.x
+  let y := min a.y b.y
+  ⟨x, y, (max a.right b.right - x).toNat, (max a.bottom b.bottom - y).toNat⟩
+
+theorem merge_covers (a b : Rect) :
+    (a.merge b).encloses a ∧ (a.merge b).encloses b := by
+  simp only [Rect.encloses, Rect.merge, Rect.right, Rect.bottom, Bool.and_eq_true,
+    decide_eq_true_eq]
+  omega
+
+/-- A crosshair paints its row and its column. With one fixed coordinate
+any changed pixel lies on one of the two lines we present. -/
+def onCross (cursor pixel : Point) : Prop :=
+  pixel.1 = cursor.1 ∨ pixel.2 = cursor.2
+
+theorem horizontal_unchanged (x u y : Int) (p : Point) (a : p.1 ≠ x) (b : p.1 ≠ u) :
+    onCross (x, y) p ↔ onCross (u, y) p := by simp [onCross, a, b]
+
+theorem vertical_unchanged (x y v : Int) (p : Point) (a : p.2 ≠ y) (b : p.2 ≠ v) :
+    onCross (x, y) p ↔ onCross (x, v) p := by simp [onCross, a, b]
+
+/-- On a valid source pixel, let i be the coordinate on the moving axis
+and j the other coordinate. Swap x and y for vertical movement. -/
+def moveLine (old next fixed i j : Int) (background previous : Nat) :=
+  let restored := if i = old then background else previous
+  let drawn := if i = next then 0xFF0000 else restored
+  if i = old ∧ j = fixed then 0xFF0000 else drawn
+
+theorem moveLine_matches_render (old next fixed i j : Int) (bg : Nat) :
+    moveLine old next fixed i j bg (if i = old ∨ j = fixed then 0xFF0000 else bg) =
+      (if i = next ∨ j = fixed then 0xFF0000 else bg) := by
+  by_cases a : i = old <;> by_cases b : i = next <;> by_cases c : j = fixed <;>
+    simp [moveLine, a, b, c] <;> grind
+
+theorem moveLine_untouched (old next fixed i j : Int) (bg prev : Nat)
+    (a : i ≠ old) (b : i ≠ next) : moveLine old next fixed i j bg prev = prev := by
+  simp [moveLine, a, b]
+
+/-- On diagonal motion, first restore the old row. Process both columns
+on each scanline before filling the new row, including its intersection. -/
+def moveBoth (x y u v i j : Int) (bg previous : Nat) :=
+  let row := if j = y then bg else previous
+  let cleared := if i = x then bg else row
+  let column := if i = u then 0xFF0000 else cleared
+  if j = v then 0xFF0000 else column
+
+theorem moveBoth_matches_render (x y u v i j : Int) (bg : Nat) :
+    moveBoth x y u v i j bg (if i = x ∨ j = y then 0xFF0000 else bg) =
+      (if i = u ∨ j = v then 0xFF0000 else bg) := by
+  grind [moveBoth]
+
+theorem horizontal_strip (x u : Int) (h : Nat) :
+    (Rect.merge ⟨x, 0, 1, h⟩ ⟨u, 0, 1, h⟩).width = (x - u).natAbs + 1 := by
+  simp only [Rect.merge, Rect.right]
+  omega
+
+theorem vertical_strip (y v : Int) (w : Nat) :
+    (Rect.merge ⟨0, y, w, 1⟩ ⟨0, v, w, 1⟩).height = (y - v).natAbs + 1 := by
+  simp only [Rect.merge, Rect.bottom]
+  omega
+
+def changedBands (old next : Frame) : List Rect :=
+  match old.start, next.start, old.cursor, next.cursor with
+  | none, none, some (x,y), some (u,v) =>
+    let (w,h) := next.size
+    let line := clip next.size
+    if y == v then [line x 0 (x+1) h, line u 0 (u+1) h].filterMap id
+    else if x == u then [line 0 y w (y+1), line 0 v w (v+1)].filterMap id
+    else old.bands ++ next.bands
+  | _, _, _, _ => old.bands ++ next.bands
+
+/-- On Windows a single bounding box presents the change atomically. -/
 def damage (windows : Bool) (old next : Frame) (age : Nat := 1) : List Rect :=
   let (w,h) := next.size
   if w == 0 || h == 0 then []
-  else if windows || age != 1 || old.size != next.size then [⟨0, 0, w, h⟩]
+  else if age != 1 || old.size != next.size then [⟨0, 0, w, h⟩]
   else if old == next then []
-  else old.bands ++ next.bands
+  else match changedBands old next with
+       | [] => []
+       | first :: rest => if windows then [rest.foldl Rect.merge first] else first :: rest
 
 def Frame.draws (f : Frame) (p : Point) : Bool := f.bands.any (·.hit p)
 def Frame.color (f : Frame) : Nat := if f.start.isSome then 0x00C8FF else 0xFF0000
@@ -372,7 +508,8 @@ def render (background : Image) (f : Frame) : Image :=
   fun p => if f.draws p then f.color else background p
 
 /-- Pixel semantics of restoring the old bands and drawing the new ones.
-Rust visits O(w + h) pixels on movement and none for an unchanged frame.
+Straight crosshair moves visit at most two lines and one intersection.
+Other moves cost O(w + h) and unchanged frames require no writes.
 Resizing rebuilds the background in O(w h). Presentation cost is separate. -/
 def update (background previous : Image) (old next : Frame) : Image :=
   if old.size ≠ next.size then render background next
@@ -430,9 +567,9 @@ private def stale := render bg (cursorAt 1)
 #guard damage false (cursorAt 2) (cursorAt 2) 2 == [⟨0, 0, 8, 8⟩]
 
 /-! ## Redraw scheduling
-The scheduler coalesces updates in first-seen order. With hash membership,
-marking is amortized expected O(1). Draining k dirty monitors takes expected
-O(k) plus drawing. Time values are nanoseconds.
+The scheduler coalesces updates in first-seen order. Marking takes O(1)
+after growing the flag array to the monitor count. Draining k dirty monitors
+takes O(k) plus drawing. Time values are nanoseconds.
 -/
 
 def frameInterval (millihertz : Nat) :=
@@ -441,15 +578,20 @@ def frameInterval (millihertz : Nat) :=
 structure Scheduler where
   due : Nat := 0
   pending : Array Nat := #[]
-  seen : Std.HashSet Nat := {}
+  seen : Array Bool := #[]
 
 def Scheduler.mark (s : Scheduler) (i : Nat) : Scheduler :=
-  if s.seen.contains i then s else
-    { s with pending := s.pending.push i, seen := s.seen.insert i }
+  if s.seen[i]?.getD false then s else
+    let flags := s.seen ++ Array.replicate (i + 1 - s.seen.size) false
+    { s with pending := s.pending.push i, seen := flags.set! i true }
 
-def Scheduler.takeDue (s : Scheduler) (now interval : Nat) : Array Nat × Scheduler :=
+def Scheduler.takeDue (s : Scheduler) (now interval : Nat) (rates : Array Nat := #[]) :
+    Array Nat × Scheduler :=
   if s.pending.isEmpty || now < s.due then (#[], s)
-  else (s.pending, { due := now + interval })
+  else
+    let delays := s.pending.toList.map (fun i => rates[i]?.getD interval)
+    let seen := s.pending.foldl (fun flags i => flags.set! i false) s.seen
+    (s.pending, { due := now + delays.min?.getD interval, seen })
 
 def Scheduler.deadline (s : Scheduler) : Option Nat :=
   if s.pending.isEmpty || s.due == 0 then none else some s.due
@@ -460,14 +602,22 @@ private def cross : Frame := ⟨(20, 10), none, some (2, 3)⟩
 #guard damage false cross cross == []
 #guard damage false cross {cross with cursor := some (8, 6)} ==
   [⟨0,3,20,1⟩, ⟨2,0,1,10⟩, ⟨0,6,20,1⟩, ⟨8,0,1,10⟩]
-#guard damage true cross cross == [⟨0,0,20,10⟩]
+#guard damage true cross cross == []
+#guard damage true cross {cross with cursor := some (3, 3)} == [⟨2,0,2,10⟩]
+#guard damage false cross {cross with cursor := some (2, 4)} == [⟨0,3,20,1⟩, ⟨0,4,20,1⟩]
+#guard damage true cross {cross with cursor := some (8, 6)} == [⟨0,0,20,10⟩]
+private def border : Frame := ⟨(100, 100), some (10, 10), some (20, 20)⟩
+#guard damage true border {border with cursor := some (22, 23)} == [⟨9,9,15,16⟩]
 #guard render (fun _ => 0) {cross with start := some (19, 9)} (19, 5) == 0x00C8FF
 #guard frameInterval 0 == 16666666
-private def burst := ((Scheduler.mk 10 #[] {}).mark 2 |>.mark 1 |>.mark 2)
+private def burst := ((Scheduler.mk 10 #[] #[]).mark 2 |>.mark 1 |>.mark 2)
+#guard (burst.takeDue 10 10).2.seen == #[false, false, false]
 #guard (burst.takeDue 9 10).1 == #[]
 #guard (burst.takeDue 10 10).1 == #[2, 1]
 #guard (burst.takeDue 10 10).2.due == 20
 #guard (burst.takeDue 10 10).2.deadline == none
 #guard ((burst.takeDue 10 10).2.mark 1).deadline == some 20
+#guard (burst.takeDue 10 10 #[16, 5]).2.due == 15
+#guard (((burst.takeDue 10 10).2.mark 1).takeDue 20 10 #[16, 30]).2.due == 50
 
 end RustShot.Selection

@@ -40,11 +40,7 @@ run = [
 
 [tasks."test:lean"]
 description = "Check the executable algorithm models and proofs with Lean 4"
-run = '''
-for source in formal/*.lean; do
-  rtk proxy lean -DwarningAsError=true "$source" || exit 1
-done
-'''
+depends = ["lean"]
 
 [tasks.lint]
 description = "Check all targets and the duplication detector with Clippy"
@@ -73,14 +69,19 @@ run = "rtk cargo bench"
 
 [tasks.duplication]
 description = "Check the application source for duplicate code"
-run = "rtk cargo run --manifest-path tools/check_duplicates/Cargo.toml -- src"
+run = "rtk cargo run --release --manifest-path tools/check_duplicates/Cargo.toml -- src"
+
+[tasks.lean]
+description = "Verify RustShot algorithm models and bounds"
+run = "rtk proxy python ci/check_lean.py"
 
 [tasks.ci]
-description = "Run the local format, Clippy, duplication and test checks"
+description = "Run the local format, Clippy, duplication, Lean and test checks"
 run = [
   { task = "fmt:check" },
   { task = "lint" },
   { task = "duplication" },
+  { task = "lean" },
   { task = "test" },
 ]
 

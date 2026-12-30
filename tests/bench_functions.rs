@@ -301,6 +301,20 @@ fn rgba_to_bgra_bottom_up_2x2() {
 }
 
 #[test]
+fn rgba_region_uses_source_stride_when_clipping_wider_rows() {
+    let rgba = [
+        1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, // top row
+        9, 10, 11, 12, 13, 14, 15, 16, 88, 88, 88, 88, // bottom row
+    ];
+    let mut output = [0; 16];
+    rustshot::record::rgba_region_to_bgra_bottom_up_into(&rgba, 3, 2, &mut output, 2, 2);
+    assert_eq!(
+        output,
+        [11, 10, 9, 12, 15, 14, 13, 16, 3, 2, 1, 4, 7, 6, 5, 8]
+    );
+}
+
+#[test]
 fn rgba_to_bgra_bottom_up_1x1() {
     let rgba = vec![100, 150, 200, 255];
     let result = rustshot::record::rgba_to_bgra_bottom_up(&rgba, 1, 1);
@@ -1216,6 +1230,27 @@ fn settings_default_recordings_dir_is_child_of_screenshots_dir() {
 // ---------------------------------------------------------------------------
 // selection::Region public API
 // ---------------------------------------------------------------------------
+
+#[test]
+fn packed_crop_preserves_row_offsets_across_vector_and_tail_pixels() {
+    let (width, height) = (23, 4);
+    let packed: Vec<u32> = (0..width * height)
+        .map(|i| (i << 24) | (i << 16) | ((255 - i) << 8) | (i + 1))
+        .collect();
+    let region = rustshot::selection::Region {
+        physical_x: 3,
+        physical_y: 1,
+        physical_width: 19,
+        physical_height: 3,
+    };
+
+    let crop = rustshot::selection::crop_packed_region(width, height, &packed, region).unwrap();
+    assert_eq!(crop.dimensions(), (19, 3));
+    for (x, y, pixel) in crop.enumerate_pixels() {
+        let i = ((y + 1) * width + x + 3) as u8;
+        assert_eq!(pixel.0, [i, 255 - i, i + 1, 255], "at ({x}, {y})");
+    }
+}
 
 #[test]
 fn selection_region_copy_preserves_values() {
