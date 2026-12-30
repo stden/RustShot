@@ -9874,6 +9874,40 @@ mod tests {
     }
 
     #[test]
+    fn screen_layout_metadata_preserves_geometry_scale_and_primary_flag() {
+        let mut screen = Screen {
+            display_info: screenshots::display_info::DisplayInfo {
+                id: 7,
+                name: String::new(),
+                friendly_name: String::new(),
+                #[cfg(target_os = "linux")]
+                raw_handle: xcb::Xid::none(),
+                #[cfg(not(target_os = "linux"))]
+                raw_handle: Default::default(),
+                x: -1920,
+                y: 120,
+                width: 1920,
+                height: 1080,
+                width_mm: 530,
+                height_mm: 300,
+                rotation: 0.0,
+                scale_factor: 1.25,
+                frequency: 60.0,
+                is_primary: false,
+                is_builtin: false,
+            },
+        };
+
+        for primary in [false, true] {
+            screen.display_info.is_primary = primary;
+            assert_eq!(
+                screen_layout_metadata(&screen),
+                (-1920, 120, 1920, 1080, 1.25, primary)
+            );
+        }
+    }
+
+    #[test]
     fn pre_capture_monitors_defers_single_and_preserves_failed_slots() {
         let caller = std::thread::current().id();
         for handles in [&[][..], &[7][..]] {
