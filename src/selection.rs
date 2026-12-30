@@ -2905,13 +2905,20 @@ fn run_selection_overlay<T>(
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("Event loop error: {}", e))?;
+    let result = finish_selection_overlay(app, extract);
+    flush_pending_win32_messages();
+    result
+}
+
+fn finish_selection_overlay<T>(
+    mut app: SelectionApp,
+    extract: impl FnOnce(&mut SelectionApp) -> T,
+) -> Result<(Region, T), String> {
     app.release_window();
     let setup_error = app.setup_error.take();
     let cancelled = app.cancelled;
     let result = app.result;
     let selected = extract(&mut app);
-    drop(app);
-    flush_pending_win32_messages();
     if let Some(err) = setup_error {
         return Err(err);
     }
@@ -3672,31 +3679,22 @@ mod tests {
     #[test]
     fn selection_app_start_and_end_drag_simulation() {
         let mut app = SelectionApp::new(vec![0u8; 64], 4, 4, 0, 0);
-        // Simulate mouse move
-        app.current_pos = Some((1, 1));
-        // Simulate mouse press
-        app.is_dragging = true;
-        app.start_pos = app.current_pos;
-        // Simulate mouse move during drag
-        app.current_pos = Some((3, 3));
-        // Simulate mouse release
-        app.is_dragging = false;
-        if let (Some(start), Some(end)) = (app.start_pos, app.current_pos) {
-            app.result = build_region_from_drag(start, end);
-        }
-        // Region is 2x2, which is < 5, so None
+        app.handle_cursor_moved_on_monitor(0, (1, 1));
+        app.handle_mouse_press_on_monitor(0);
+        app.handle_cursor_moved_on_monitor(0, (3, 3));
+        assert!(!app.handle_mouse_release());
+        assert!(!app.is_dragging);
+        assert_eq!(app.start_pos, None);
         assert!(app.result.is_none());
     }
 
     #[test]
     fn selection_app_large_drag_produces_region() {
         let mut app = SelectionApp::new(vec![0u8; 400 * 400 * 4], 400, 400, 0, 0);
-        app.start_pos = Some((10, 10));
-        app.current_pos = Some((100, 100));
-        app.is_dragging = false;
-        if let (Some(start), Some(end)) = (app.start_pos, app.current_pos) {
-            app.result = build_region_from_drag(start, end);
-        }
+        app.handle_cursor_moved_on_monitor(0, (10, 10));
+        app.handle_mouse_press_on_monitor(0);
+        app.handle_cursor_moved_on_monitor(0, (100, 100));
+        assert!(app.handle_mouse_release());
         let region = app.result.unwrap();
         assert_eq!(region.physical_x, 10);
         assert_eq!(region.physical_y, 10);
@@ -7098,6 +7096,11 @@ mod tests {
             actual_resized,
             reference_render(12, 10, Some((1, 1)), Some((8, 7)))
         );
+
+        // A taller surface may have an extra row outside the captured image.
+        let mut taller = vec![0u32; src_w * (src_h + 1)];
+        render_selection_overlay_frame(&mut taller, src_w, src_h + 1, &packed, src_w, None, None);
+        assert_eq!(taller, reference_render(src_w, src_h + 1, None, None));
     }
 
     #[test]
@@ -7504,8 +7507,10 @@ mod tests {
         let drag_redraw = app.handle_cursor_moved_on_monitor(1, (700, 550));
         assert_eq!(drag_redraw, vec![1]);
         assert_eq!(app.current_pos, Some((700, 550)));
+        assert!(app.cursor_redraws(1, (700, 550)).is_empty());
 
         assert!(app.handle_mouse_release());
+        assert!(!app.handle_mouse_release());
         assert!(!app.is_dragging);
         assert_eq!(app.selected_monitor, 1);
         assert_eq!(app.result, Some(test_region(300, 250, 400, 300)));
@@ -7516,7 +7521,6 @@ mod tests {
         assert_eq!(packed[0], 0xFF22_2222);
     }
 
-    #[cfg(windows)]
     #[test]
     fn cursor_redraws_are_coalesced_until_the_display_deadline() {
         let now = Instant::now();
@@ -7540,7 +7544,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn cursor_redraw_deadline_keeps_every_affected_monitor_once() {
         let now = Instant::now();
@@ -7609,7 +7612,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn stale_resize_events_do_not_reallocate_the_fullscreen_surface() {
         let physical_size = (1920, 1080);
@@ -7682,15 +7684,20 @@ mod tests {
         assert_eq!(visible, next);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_overlay_uses_borderless_fullscreen_for_physical_monitor_bounds() {
+    fn overlay_uses_physical_monitor_bounds_without_decorations() {
         // A 125% DPI transition must not shrink this overlay to 1536x864.
         let attributes = monitor_window_attributes(1920, 1080, 1920, 0);
+        assert!(!attributes.decorations);
+        assert!(!attributes.resizable);
+        assert_eq!(attributes.window_level, WindowLevel::AlwaysOnTop);
+        #[cfg(windows)]
         assert!(matches!(
             attributes.fullscreen,
             Some(winit::window::Fullscreen::Borderless(_))
         ));
+        #[cfg(not(windows))]
+        assert!(attributes.fullscreen.is_none());
         assert_eq!(
             attributes.inner_size,
             Some(winit::dpi::Size::Physical(PhysicalSize::new(1920, 1080)))
@@ -7700,6 +7707,25 @@ mod tests {
             Some(winit::dpi::Position::Physical(PhysicalPosition::new(
                 1920, 0
             )))
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn moving_the_crosshair_presents_only_its_old_and_new_lines() {
+        let last = OverlayDamage {
+            surface_size: Some((20, 10)),
+            start_pos: None,
+            current_pos: Some((2, 3)),
+        };
+        let rects = monitor_present_damage_rects(last, 20, 10, None, Some((8, 6)));
+        let lines: Vec<_> = rects
+            .iter()
+            .map(|r| (r.x, r.y, r.width.get(), r.height.get()))
+            .collect();
+        assert_eq!(
+            lines,
+            [(0, 3, 20, 1), (2, 0, 1, 10), (0, 6, 20, 1), (8, 0, 1, 10)]
         );
     }
 
@@ -8106,6 +8132,233 @@ mod tests {
     }
 
     #[test]
+    fn overlay_reports_setup_failure_before_cancellation_or_missing_selection() {
+        let mut app = SelectionApp::new(Vec::new(), 0, 0, 0, 0);
+        app.setup_error = Some("surface unavailable".into());
+        app.cancelled = true;
+        assert_eq!(
+            finish_selection_overlay(app, |_| ()).unwrap_err(),
+            "surface unavailable"
+        );
+        let idle = SelectionApp::new(Vec::new(), 0, 0, 0, 0);
+        assert_eq!(
+            finish_selection_overlay(idle, |_| ()).unwrap_err(),
+            "No region selected"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod desktop {
+        use super::*;
+        use winit::{
+            event::DeviceId,
+            platform::{
+                pump_events::{EventLoopExtPumpEvents, PumpStatus},
+                x11::EventLoopBuilderExtX11,
+            },
+            window::WindowId,
+        };
+
+        // Winit supplies the ActiveEventLoop during the initial non-blocking pump.
+        // Feed events directly to the handler, without sending mouse input to X11.
+        struct Trace<F>(Option<F>);
+
+        impl<F: FnOnce(&ActiveEventLoop)> ApplicationHandler for Trace<F> {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                self.0.take().unwrap()(event_loop);
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+
+        fn x11_event_loop() -> EventLoop<()> {
+            EventLoop::builder()
+                .with_x11()
+                .with_any_thread(true)
+                .build()
+                .unwrap()
+        }
+
+        fn with_overlay(test: impl FnOnce(&ActiveEventLoop, SelectionApp, WindowId, WindowId)) {
+            if !crate::desktop_test::run_on_private_display() {
+                return;
+            }
+
+            let mut event_loop = x11_event_loop();
+            let captures = (0..2)
+                .map(|index| MonitorCapture {
+                    packed_background: vec![index as u32; 16 * 12],
+                    width: 16,
+                    height: 12,
+                    origin_x: index * 16,
+                    origin_y: 0,
+                })
+                .collect();
+            let mut app = SelectionApp::with_monitors(captures, 0);
+            let mut trace = Trace(Some(move |active: &ActiveEventLoop| {
+                app.resumed(active);
+                assert_eq!(app.setup_error, None);
+                let first = app.window.as_ref().unwrap().id();
+                let second = app.extra_monitors[0].window.as_ref().unwrap().id();
+                app.resumed(active);
+                assert_eq!(app.find_monitor_by_window_id(first), Some(0));
+                assert_eq!(app.find_monitor_by_window_id(second), Some(1));
+                test(active, app, first, second);
+            }));
+            assert!(matches!(
+                event_loop.pump_app_events(Some(Duration::ZERO), &mut trace),
+                PumpStatus::Exit(0)
+            ));
+        }
+
+        fn mouse(button: MouseButton, state: ElementState) -> WindowEvent {
+            WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                button,
+                state,
+            }
+        }
+
+        #[test]
+        fn selection_entry_points_report_a_preexisting_event_loop() {
+            if !crate::desktop_test::run_on_private_display() {
+                return;
+            }
+            let _event_loop = x11_event_loop();
+            for error in [
+                select_region().unwrap_err(),
+                select_region_for_recording().unwrap_err(),
+            ] {
+                assert!(error.starts_with("Failed to create event loop:"), "{error}");
+            }
+        }
+
+        #[test]
+        fn missing_display_reports_enumeration_failure_before_selection() {
+            if !crate::desktop_test::run_in_session("tty") {
+                return;
+            }
+            for error in [
+                capture_monitors_for_selection().unwrap_err(),
+                capture_screen_at_cursor().unwrap_err(),
+                capture_virtual_desktop().unwrap_err(),
+            ] {
+                assert!(error.starts_with("Failed to get screens:"), "{error}");
+            }
+        }
+
+        #[test]
+        fn unsupported_x11_depth_propagates_through_each_capture_path() {
+            if !crate::desktop_test::run_on_private_display_with_depth(30) {
+                return;
+            }
+            for error in [
+                capture_monitors_for_selection().unwrap_err(),
+                capture_screen_at_cursor().unwrap_err(),
+                capture_virtual_desktop().unwrap_err(),
+                crate::capture::capture_screenshot(None, crate::capture::Format::Png, None)
+                    .unwrap_err(),
+            ] {
+                assert!(error.starts_with("Failed to capture screen:"), "{error}");
+                assert!(error.contains("30") && error.contains("depth"), "{error}");
+            }
+        }
+
+        #[test]
+        fn overlay_drag_retries_on_second_monitor_and_releases_both_surfaces() {
+            with_overlay(|active, mut app, first, second| {
+                let press = || mouse(MouseButton::Left, ElementState::Pressed);
+                let release = || mouse(MouseButton::Left, ElementState::Released);
+                let moved = |x, y| WindowEvent::CursorMoved {
+                    device_id: DeviceId::dummy(),
+                    position: PhysicalPosition::new(x, y),
+                };
+                app.window_event(active, first, WindowEvent::Focused(false));
+                app.window_event(
+                    active,
+                    first,
+                    mouse(MouseButton::Middle, ElementState::Pressed),
+                );
+                app.window_event(active, first, release());
+                assert_idle_selection(&app);
+                app.window_event(active, second, press());
+                app.window_event(active, second, moved(2.5, 3.5));
+                app.window_event(active, second, release());
+                assert!(!app.is_dragging);
+                assert!(!active.exiting());
+                assert_eq!(app.result, None);
+
+                app.window_event(active, second, press());
+                app.window_event(active, second, moved(13.5, 11.5));
+                app.window_event(active, first, WindowEvent::RedrawRequested);
+                app.window_event(active, second, WindowEvent::RedrawRequested);
+                assert_eq!(app.damage.current_pos, None);
+                assert_eq!(app.extra_monitors[0].damage.current_pos, Some((13, 11)));
+                app.window_event(active, second, release());
+                assert!(app.window.is_none() && app.surface.is_none());
+                assert!(app.extra_monitors[0].window.is_none());
+                assert!(app.extra_monitors[0].surface.is_none());
+                // A resize queued before teardown must not affect the captured pixels.
+                app.window_event(
+                    active,
+                    second,
+                    WindowEvent::Resized(PhysicalSize::new(1, 1)),
+                );
+                let (region, (pixels, width, height, monitor)) =
+                    finish_selection_overlay(app, SelectionApp::take_selected_monitor_capture)
+                        .unwrap();
+                assert_eq!(region, test_region(2, 3, 11, 8));
+                assert_eq!((width, height, monitor), (16, 12, 1));
+                assert_eq!(pixels, vec![1; 16 * 12]);
+            });
+        }
+
+        #[test]
+        fn overlay_resizes_each_surface_and_cancels_on_close() {
+            with_overlay(|active, mut app, first, second| {
+                let size = |width| WindowEvent::Resized(PhysicalSize::new(width, 10));
+                for _ in 0..2 {
+                    app.window_event(active, first, size(11));
+                    app.window_event(active, second, size(14));
+                }
+                assert_eq!(app.damage.surface_size, Some((11, 10)));
+                assert_eq!(app.extra_monitors[0].damage.surface_size, Some((14, 10)));
+                app.window_event(active, first, WindowEvent::CloseRequested);
+                app.window_event(active, first, size(1));
+                assert!(app.surface.is_none());
+                assert_eq!(
+                    finish_selection_overlay(app, |app| app.selected_monitor).unwrap_err(),
+                    "Selection cancelled"
+                );
+            });
+        }
+
+        #[test]
+        fn overlay_schedules_one_final_redraw_and_cancels_on_right_click() {
+            with_overlay(|active, mut app, first, _| {
+                let now = Instant::now();
+                app.redraw_scheduler.mark_dirty(0);
+                app.flush_cursor_redraws(active, now);
+                app.redraw_scheduler.mark_dirty(0);
+                app.flush_cursor_redraws(active, now);
+                let deadline = now + app.redraw_scheduler.interval;
+                assert_eq!(active.control_flow(), ControlFlow::WaitUntil(deadline));
+                app.flush_cursor_redraws(active, deadline);
+                app.about_to_wait(active);
+                assert_eq!(active.control_flow(), ControlFlow::Wait);
+                app.window_event(
+                    active,
+                    first,
+                    mouse(MouseButton::Right, ElementState::Pressed),
+                );
+                assert!(app.cancelled);
+                assert!(app.packed_background.is_empty());
+                assert!(app.extra_monitors[0].packed_background.is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn test_multi_monitor_draw_and_release_window_without_surfaces_are_safe() {
         let captures = vec![
             MonitorCapture {
@@ -8134,6 +8387,10 @@ mod tests {
         app.release_window();
         assert!(app.window.is_none());
         assert!(app.extra_monitors[0].window.is_none());
+        let stale_id = winit::window::WindowId::dummy();
+        assert_eq!(app.find_monitor_by_window_id(stale_id), None);
+        app.active_monitor = 0;
+        assert_eq!(app.find_monitor_by_window_id(stale_id), None);
     }
 
     #[test]
@@ -8317,24 +8574,30 @@ mod tests {
 
     #[test]
     fn test_live_screen_capture_helpers_when_display_available() {
-        let Ok(screens) = Screen::all() else {
+        #[cfg(target_os = "linux")]
+        if !crate::desktop_test::run_on_private_display() {
             return;
-        };
-        let Some(first) = screens.first() else {
-            return;
-        };
+        }
 
-        let Ok((packed, w, h)) = capture_screen_packed(first) else {
+        let capture_first = || {
+            let screens = Screen::all().map_err(|e| e.to_string())?;
+            let first = screens.first().ok_or("No screens found")?;
+            let capture = capture_screen_packed(first)?;
+            #[cfg(windows)]
+            {
+                let (win_packed, ww, wh) =
+                    capture_screen_packed_win32(first.display_info.raw_handle.0 as isize).unwrap();
+                assert_eq!(win_packed.len(), (ww as usize) * (wh as usize));
+            }
+            Ok::<_, String>(capture)
+        };
+        #[cfg(target_os = "linux")]
+        let (packed, w, h) = capture_first().expect("capture the virtual display");
+        #[cfg(not(target_os = "linux"))]
+        let Ok((packed, w, h)) = capture_first() else {
             return;
         };
         assert_eq!(packed.len(), (w as usize) * (h as usize));
-
-        #[cfg(windows)]
-        {
-            let (win_packed, ww, wh) =
-                capture_screen_packed_win32(first.display_info.raw_handle.0 as isize).unwrap();
-            assert_eq!(win_packed.len(), (ww as usize) * (wh as usize));
-        }
 
         let (mon_captures, kept_screens, active_idx) = capture_monitors_for_selection().unwrap();
         assert!(!mon_captures.is_empty());
@@ -8346,6 +8609,16 @@ mod tests {
 
         let vd_cap = capture_virtual_desktop().unwrap();
         assert!(vd_cap.width > 0 && vd_cap.height > 0);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(kept_screens.len(), 1);
+            assert_eq!((cursor_cap.width, cursor_cap.height), (w, h));
+            assert_eq!((vd_cap.width, vd_cap.height), (w, h));
+            assert_eq!(cursor_cap.packed_background, packed);
+            assert_eq!(mon_captures[active_idx].packed_background, packed);
+            assert_eq!(pack_rgba_to_softbuffer(&vd_cap.rgba_data), packed);
+        }
     }
 
     // Regression: display-info 0.5 ids are HMONITOR values; every enumerated screen must capture.

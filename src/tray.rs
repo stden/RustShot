@@ -1072,6 +1072,10 @@ mod tests {
             expected_byte_len + 4,
         ] {
             let error = icon_from_rgba_pixels(vec![0; byte_len]).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("got {byte_len}")),
+                "error must include the supplied byte count: {error}"
+            );
             assert_eq!(
                 error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
                 Some(std::io::ErrorKind::InvalidInput),

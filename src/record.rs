@@ -64,17 +64,24 @@ impl RecordingSession {
         recordings_dir: PathBuf,
     ) -> Result<Self, String> {
         validate_recording_start(fps)?;
-        let output_path = get_recording_path_in_dir(&recordings_dir);
+        Ok(Self::spawn(&recordings_dir, move |path, stop| {
+            record_loop(path, screen_x, screen_y, region, fps, stop)
+        }))
+    }
+
+    fn spawn(
+        recordings_dir: &Path,
+        record: impl FnOnce(PathBuf, mpsc::Receiver<()>) -> Result<PathBuf, String> + Send + 'static,
+    ) -> Self {
+        let output_path = get_recording_path_in_dir(recordings_dir);
         let path_clone = output_path.clone();
         let (stop_tx, stop_rx) = mpsc::sync_channel(1);
-        let join = thread::spawn(move || {
-            record_loop(path_clone, screen_x, screen_y, region, fps, stop_rx)
-        });
-        Ok(Self {
+        let join = thread::spawn(move || record(path_clone, stop_rx));
+        Self {
             stop_tx,
             join: Some(join),
             output_path,
-        })
+        }
     }
 
     /// Signal the recording thread to stop and wait for the MP4 to be finalized.
@@ -452,10 +459,8 @@ pub fn rgba_region_to_bgra_bottom_up_into(
     else {
         return;
     };
-    if copy_w == dst_width as usize
-        && copy_h == dst_height as usize
-        && rgba.len() >= total_dst_bytes
-    {
+    // The tight conversion reads contiguous rows with the destination stride.
+    if src_width == dst_width && src_height >= dst_height && rgba.len() >= total_dst_bytes {
         rgba_to_bgra_bottom_up_into(rgba, out, dst_width, dst_height);
         return;
     }
@@ -1230,16 +1235,7 @@ mod tests {
         let dir = get_recording_dir();
         let rustshot = dir.parent().expect("recordings must have parent");
         let grandparent = rustshot.parent().expect("RustShot must have parent");
-        let name = grandparent
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(".");
-        // Grandparent is either the OS pictures dir (some name) or "." as fallback
-        // We cannot predict the exact name, but it must be non-empty
-        assert!(
-            !name.is_empty(),
-            "grandparent directory name should not be empty, got: {name}"
-        );
+        assert_eq!(grandparent, crate::settings::dir_or_current(dirs::picture_dir()));
     }
 
     #[test]
@@ -2105,12 +2101,7 @@ mod tests {
     #[test]
     fn recording_session_start_nonzero_fps_fails_on_non_windows() {
         let result = RecordingSession::start(0, 0, test_region(0, 0, 100, 100), 30);
-        assert!(result.is_err());
-        // Can't use unwrap_err (no Debug on RecordingSession), so use match
-        match result {
-            Err(e) => assert!(e.contains("only supported on Windows")),
-            Ok(_) => panic!("expected error on non-windows"),
-        }
+        assert_eq!(result.err().as_deref(), Some("Recording is only supported on Windows"));
     }
 
     // -------------------------------------------------------------------------
@@ -2201,36 +2192,31 @@ mod tests {
         assert!(!result.unwrap_err().is_empty());
     }
 
-    // -------------------------------------------------------------------------
-    // RecordingSession start/stop on non-windows
-    // -------------------------------------------------------------------------
-
-    #[cfg(not(windows))]
     #[test]
-    fn recording_session_stop_returns_error_on_non_windows() {
-        let session = RecordingSession::start(0, 0, test_region(0, 0, 100, 100), 30);
-        // start itself should fail on non-windows because the thread returns Err
-        // but the session is created before the thread finishes
-        match session {
-            Ok(s) => {
-                let result = s.stop();
-                assert!(result.is_err());
-            }
-            Err(e) => assert!(e.contains("only supported on Windows")),
-        }
+    fn recording_worker_receives_the_output_path_and_stops_on_request() {
+        let directory = PathBuf::from("custom recordings");
+        let session = RecordingSession::spawn(&directory, |path, stop| {
+            stop.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            Ok(path)
+        });
+        let path = session.output_path().clone();
+        assert_eq!(path.parent(), Some(directory.as_path()));
+        assert_eq!(path.extension().unwrap(), "mp4");
+        assert!(!session.is_finished());
+        assert_eq!(session.stop(), Ok(path));
     }
 
-    #[cfg(not(windows))]
     #[test]
-    fn recording_session_output_path_is_mp4_even_on_non_windows() {
-        let session = RecordingSession::start(0, 0, test_region(0, 0, 100, 100), 30);
-        if let Ok(s) = session {
-            assert_eq!(
-                s.output_path().extension().and_then(|e| e.to_str()),
-                Some("mp4")
-            );
-            let _ = s.stop();
+    fn recording_worker_can_finish_before_stop_is_requested() {
+        let session = RecordingSession::spawn(Path::new("recordings"), |_, _| {
+            Err("encoder unavailable".into())
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
         }
+        assert_eq!(session.stop(), Err("encoder unavailable".into()));
     }
 
     // --- frame_duration_hns high fps tests ---
@@ -3701,6 +3687,20 @@ mod tests {
         let res = unsafe { GdiRegionCapturer::new(0, test_region(0, 0, 64, 64)) };
         assert!(res.is_err());
         assert!(res.err().unwrap().contains("GetMonitorInfoW failed"));
+    }
+
+    #[test]
+    fn cropping_a_wide_frame_uses_the_source_stride_for_each_row() {
+        // The middle two pixels sit on opposite sides of a row boundary.
+        let rgba = [
+            1, 2, 3, 4, 5, 6, 7, 8,
+            9, 10, 11, 12, 13, 14, 15, 16,
+        ];
+        let mut output = [0; 8];
+        rgba_region_to_bgra_bottom_up_into(&rgba, 2, 2, &mut output, 1, 2);
+        assert_eq!(output, [11, 10, 9, 12, 3, 2, 1, 4]);
+        bgra_top_down_region_to_bottom_up_into(&rgba, 2, 2, &mut output, 1, 2);
+        assert_eq!(output, [9, 10, 11, 12, 1, 2, 3, 4]);
     }
 
     #[test]

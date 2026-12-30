@@ -3835,6 +3835,23 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn portal_cleanup_does_not_remove_directories_or_mask_decode_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("shot.png");
+        let error = capture_screenshot_via_portal_with(
+            || Ok(dir.path().to_owned()),
+            Some(output.clone()),
+            Format::Png,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(error.contains("Failed to read the screenshot"), "{error}");
+        assert!(dir.path().exists());
+        assert!(!output.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn portal_capture_saves_requested_format_and_removes_portal_copy() {
         let root = portal_test_dir("save_format");
         let portal_file = root.join("portal.png");

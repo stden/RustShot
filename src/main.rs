@@ -33,6 +33,9 @@ use rustshot::{capture, cli, hotkeys, record, selection, settings, tray};
 
 mod child_process;
 mod clipboard;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/mod.rs"]
+mod desktop_test;
 #[cfg(any(windows, test))]
 mod folder;
 #[cfg(target_os = "linux")]
@@ -133,6 +136,7 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -305,7 +309,7 @@ impl RustShotApp {
         );
     }
 
-    fn handle_capture(&mut self) {
+    fn handle_capture(&mut self, command_for: impl FnOnce(PathBuf) -> Command) {
         #[cfg(target_os = "linux")]
         let sender = self.selection_image_sender.clone();
         spawn_selection_if_idle_with(
@@ -313,7 +317,7 @@ impl RustShotApp {
             |child| child.try_wait(),
             std::env::current_exe,
             |exe| {
-                let mut command = std::process::Command::new(exe);
+                let mut command = command_for(exe);
                 command.arg("--select");
                 #[cfg(target_os = "linux")]
                 command
@@ -377,7 +381,7 @@ impl RustShotApp {
         );
     }
 
-    fn handle_recording_toggle(&mut self) {
+    fn handle_recording_toggle(&mut self, command_for: impl FnOnce(PathBuf) -> Command) {
         let _ = toggle_recording_child_with(
             &mut self.children.recording,
             |child| child.try_wait(),
@@ -388,7 +392,7 @@ impl RustShotApp {
             },
             std::env::current_exe,
             |exe| {
-                std::process::Command::new(&exe)
+                command_for(exe)
                     .arg("--select-record")
                     .stdin(std::process::Stdio::piped())
                     .spawn()
@@ -728,6 +732,31 @@ fn open_screenshots_folder_at_with_handlers<CreateDir, OpenDir>(
     open_dir(dir);
 }
 
+/// Poll shortcuts before menu clicks, dispatching both through the same command path.
+fn tray_commands(
+    keys: hotkeys::ParsedHotkeys,
+    shortcuts: impl IntoIterator<Item = GlobalHotKeyEvent>,
+    clicks: impl IntoIterator<Item = tray_icon::menu::MenuEvent>,
+) -> impl Iterator<Item = tray::MenuCommand> {
+    let [capture, window, record] = keys.0;
+    let pressed = shortcuts.into_iter().filter_map(move |event| {
+        if event.state != HotKeyState::Pressed {
+            return None;
+        }
+        match event.id {
+            id if id == capture.id() => Some(tray::MenuCommand::Capture),
+            id if id == window.id() => Some(tray::MenuCommand::CaptureWindow),
+            id if id == record.id() => Some(tray::MenuCommand::ToggleRecording),
+            _ => None,
+        }
+    });
+    pressed.chain(
+        clicks
+            .into_iter()
+            .filter_map(|event| tray::MenuCommand::from_id(&event.id.0)),
+    )
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 impl ApplicationHandler for RustShotApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -758,29 +787,16 @@ impl ApplicationHandler for RustShotApp {
             linux_desktop::service_events();
             self.receive_selection_result();
         }
-        // Handle hotkey events
-        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
-            if event.id == self.hotkeys.keys().0[0].id() && event.state == HotKeyState::Pressed {
-                self.handle_capture();
-            }
-            if event.id == self.hotkeys.keys().0[1].id() && event.state == HotKeyState::Pressed {
-                self.handle_window_capture();
-            }
-            if event.id == self.hotkeys.keys().0[2].id() && event.state == HotKeyState::Pressed {
-                self.handle_recording_toggle();
-            }
-        }
-
-        // Handle menu events
-        while let Ok(event) = tray::menu_receiver().try_recv() {
-            let Some(command) = tray::MenuCommand::from_id(&event.id.0) else {
-                continue;
-            };
+        for command in tray_commands(
+            self.hotkeys.keys(),
+            GlobalHotKeyEvent::receiver().try_iter(),
+            tray::menu_receiver().try_iter(),
+        ) {
             match command {
-                tray::MenuCommand::Capture => self.handle_capture(),
+                tray::MenuCommand::Capture => self.handle_capture(Command::new),
                 tray::MenuCommand::CaptureWindow => self.handle_window_capture(),
                 tray::MenuCommand::OpenFolder => self.open_screenshots_folder(),
-                tray::MenuCommand::ToggleRecording => self.handle_recording_toggle(),
+                tray::MenuCommand::ToggleRecording => self.handle_recording_toggle(Command::new),
                 tray::MenuCommand::Settings => {
                     #[cfg(windows)]
                     settings_dialog::show_settings_dialog();
@@ -814,6 +830,7 @@ fn run_select_record() {
     run_select_record_with(
         || child_process::RecordingStop::listen(std::io::stdin()),
         &settings,
+        record::validate_recording_start,
         || {
             select_region_for_recording()
                 .map(|(screen, region)| ((screen.display_info.x, screen.display_info.y), region))
@@ -827,6 +844,7 @@ fn run_select_record() {
 fn run_select_record_with<ListenFn, SelectFn, Session, StartFn, IsFinishedFn, StopSessionFn>(
     listen_fn: ListenFn,
     settings: &settings::Settings,
+    validate_start: impl FnOnce(u32) -> Result<(), String>,
     select_fn: SelectFn,
     start_fn: StartFn,
     mut is_finished_fn: IsFinishedFn,
@@ -845,7 +863,7 @@ fn run_select_record_with<ListenFn, SelectFn, Session, StartFn, IsFinishedFn, St
             return;
         }
     };
-    if let Err(e) = record::validate_recording_start(settings.recording_fps) {
+    if let Err(e) = validate_start(settings.recording_fps) {
         report_child_process_error(&format!("Failed to start recording: {}", e));
         return;
     }
@@ -1200,6 +1218,135 @@ mod tests {
     use super::cli::AppMode;
     use super::*;
     use std::cell::Cell;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_receives_pixels_from_the_selection_child_pipe() {
+        if !desktop_test::run_on_private_display() {
+            return;
+        }
+
+        let mut app = RustShotApp::new().unwrap();
+        app.handle_capture(|_| {
+            // The final argument becomes $0 for sh -c. Emit one RGBA pixel.
+            let mut child = Command::new("sh");
+            child.args([
+                "-c",
+                r#"
+                test "$0" = --select && test "$RUSTSHOT_SELECTION_OUTPUT" = 1 &&
+                printf '\001\000\000\000\001\000\000\000\001\002\003\377'
+            "#,
+            ]);
+            child
+        });
+        let mut child = app.children.selection.take().unwrap();
+        assert!(child.wait().unwrap().success());
+        let image = app
+            .selection_images
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(image.dimensions(), (1, 1));
+        assert_eq!(image.as_raw(), &[1, 2, 3, 255]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_recording_toggle_closes_the_child_control_pipe() {
+        use std::io::BufRead;
+
+        if !desktop_test::run_on_private_display() {
+            return;
+        }
+
+        let mut app = RustShotApp::new().unwrap();
+        let recorder = |_| {
+            let mut child = Command::new("sh");
+            child
+                .args(["-c", r#"echo "$0"; cat >/dev/null; echo stopped"#])
+                .stdout(std::process::Stdio::piped());
+            child
+        };
+        app.handle_recording_toggle(recorder);
+        let child = app.children.recording.as_mut().unwrap();
+        assert!(child.stdin.is_some());
+        let mut output = io::BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(output.next().unwrap().unwrap(), "--select-record");
+
+        app.handle_recording_toggle(recorder);
+        assert!(app.children.recording.is_none());
+        assert_eq!(output.next().unwrap().unwrap(), "stopped");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_polls_settings_and_restores_only_invalid_shortcuts() {
+        if !desktop_test::run_on_private_display() {
+            return;
+        }
+
+        let mut app = RustShotApp::new().unwrap();
+        let mut saved = settings::load_settings();
+        app.refresh_hotkeys();
+        let previous_keys = app.hotkeys.keys();
+
+        saved.hotkeys.screenshot = "Ctrl+Shift+S".into();
+        settings::save_settings(&saved).unwrap();
+        app.next_settings_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        app.refresh_hotkeys();
+        assert_eq!(app.hotkeys.keys(), previous_keys);
+
+        app.next_settings_check = std::time::Instant::now();
+        app.refresh_hotkeys();
+        assert_eq!(app.hotkeys.keys(), saved.hotkeys.parse().unwrap());
+
+        saved.recording_fps = 25;
+        let mut invalid = saved.clone();
+        invalid
+            .hotkeys
+            .window
+            .clone_from(&invalid.hotkeys.screenshot);
+        settings::save_settings(&invalid).unwrap();
+        app.next_settings_check = std::time::Instant::now();
+        app.refresh_hotkeys();
+        assert_eq!(app.hotkeys.bindings(), &saved.hotkeys);
+        assert_eq!(settings::load_settings(), saved);
+    }
+
+    #[test]
+    fn tray_processes_pressed_shortcuts_before_menu_actions() {
+        use tray::MenuCommand::*;
+
+        let keys = hotkeys::HotkeyBindings {
+            screenshot: "Ctrl+Shift+S".into(),
+            ..Default::default()
+        }
+        .parse()
+        .unwrap();
+        let [capture, window, record] = keys.0;
+        let pressed = |key: HotKey| GlobalHotKeyEvent {
+            id: key.id(),
+            state: HotKeyState::Pressed,
+        };
+        let shortcuts = [
+            pressed(window),
+            GlobalHotKeyEvent {
+                state: HotKeyState::Released,
+                ..pressed(window)
+            },
+            pressed("PrintScreen".parse().unwrap()),
+            pressed(record),
+            pressed(capture),
+        ];
+        let menu = [tray::MENU_OPEN_FOLDER, "unknown", tray::MENU_EXIT]
+            .map(|id| tray_icon::menu::MenuEvent { id: id.into() });
+
+        assert_eq!(
+            tray_commands(keys, shortcuts, menu).collect::<Vec<_>>(),
+            [CaptureWindow, ToggleRecording, Capture, OpenFolder, Exit]
+        );
+    }
 
     #[test]
     fn clustered_format_overrides_output_extension() {
@@ -4721,15 +4868,13 @@ mod tests {
             physical_height: 64,
         };
 
-        struct BlockingReader;
-        impl io::Read for BlockingReader {
-            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                Ok(0)
-            }
-        }
-
         for case in 0..8 {
+            // Hold the writer until the session ends so the monitor cannot
+            // accidentally observe EOF while the test is selecting a region.
+            let (reader, _writer) = io::pipe().unwrap();
+            let selected = Cell::new(false);
+            let started = Cell::new(false);
+            let finalized = Cell::new(false);
             let s = if case == 1 {
                 &invalid_fps_settings
             } else {
@@ -4744,16 +4889,30 @@ mod tests {
                         stop.wait_until_stopped_or(|| false);
                         Ok(stop)
                     } else {
-                        child_process::RecordingStop::listen(BlockingReader)
+                        child_process::RecordingStop::listen(reader)
                     }
                 },
                 s,
-                || match case {
-                    2 => Err("Selection cancelled".to_string()),
-                    3 => Err("display unavailable".to_string()),
-                    _ => Ok(((0, 0), sample_region)),
+                |fps| {
+                    if fps == 0 {
+                        record::validate_recording_start(fps)
+                    } else {
+                        Ok(())
+                    }
                 },
-                |_, _, _, _, _| {
+                || {
+                    selected.set(true);
+                    match case {
+                        2 => Err("Selection cancelled".to_string()),
+                        3 => Err("display unavailable".to_string()),
+                        _ => Ok(((-1920, 10), sample_region)),
+                    }
+                },
+                |x, y, region, fps, dir| {
+                    started.set(true);
+                    assert_eq!((x, y, region), (-1920, 10, sample_region));
+                    assert_eq!(fps, s.recording_fps);
+                    assert_eq!(dir, s.recordings_dir);
                     if case == 5 {
                         Err("encoder init failed".to_string())
                     } else {
@@ -4761,7 +4920,9 @@ mod tests {
                     }
                 },
                 |_| true,
-                |_| {
+                |session| {
+                    finalized.set(true);
+                    assert_eq!(session, 123);
                     if case == 6 {
                         Ok(PathBuf::from("out.mp4"))
                     } else {
@@ -4769,6 +4930,9 @@ mod tests {
                     }
                 },
             );
+            assert_eq!(selected.get(), case >= 2, "selection in case {case}");
+            assert_eq!(started.get(), case >= 5, "recording in case {case}");
+            assert_eq!(finalized.get(), case >= 6, "finalization in case {case}");
         }
 
         let hk = HotKey::new(None, global_hotkey::hotkey::Code::PrintScreen);
