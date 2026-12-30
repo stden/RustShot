@@ -1416,6 +1416,55 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn tray_polls_on_a_deadline_and_drains_window_saves_on_exit() {
+        use std::time::{Duration, Instant};
+        use winit::platform::pump_events::EventLoopExtPumpEvents;
+
+        if !desktop_test::run_on_private_display() {
+            return;
+        }
+
+        // Borrow the active loop for one tick, without installing a tray icon.
+        struct Tick<'a>(&'a mut RustShotApp);
+        impl ApplicationHandler for Tick<'_> {
+            fn resumed(&mut self, active: &ActiveEventLoop) {
+                let delay = Duration::from_millis(40);
+                let earliest = Instant::now() + delay;
+                self.0.about_to_wait(active);
+                let latest = Instant::now() + delay;
+                let ControlFlow::WaitUntil(wake) = active.control_flow() else {
+                    panic!("tray must schedule another poll");
+                };
+                assert!((earliest..=latest).contains(&wake));
+                self.0.exiting(active);
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+
+        init_logging();
+        let mut event_loop = linux_desktop::test_event_loop();
+        let mut app = RustShotApp::new().unwrap();
+        app.handle_window_capture();
+        assert!(app.save_worker.sender.is_none());
+        log::logger().flush();
+        let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
+        assert!(
+            log.contains(
+                "Window capture error: Active window capture is only supported on Windows"
+            ),
+            "{log}"
+        );
+
+        let (done, saved) = std::sync::mpsc::channel();
+        assert!(app.save_worker.enqueue(move || done.send(()).unwrap()));
+        event_loop.pump_app_events(Some(Duration::ZERO), &mut Tick(&mut app));
+        assert!(app.save_worker.sender.is_none() && app.save_worker.join.is_none());
+        assert_eq!(saved.try_recv(), Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn tray_polls_settings_and_restores_only_invalid_shortcuts() {
         if !desktop_test::run_on_private_display() {
             return;
@@ -1426,16 +1475,19 @@ mod tests {
         let mut saved = settings::load_settings();
         app.refresh_hotkeys();
         let previous_keys = app.hotkeys.keys();
+        let previous_stamp = app.settings_stamp;
 
         saved.hotkeys.screenshot = "Ctrl+Shift+S".into();
         settings::save_settings(&saved).unwrap();
         app.next_settings_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
         app.refresh_hotkeys();
         assert_eq!(app.hotkeys.keys(), previous_keys);
+        assert_eq!(app.settings_stamp, previous_stamp);
 
         app.next_settings_check = std::time::Instant::now();
         app.refresh_hotkeys();
         assert_eq!(app.hotkeys.keys(), saved.hotkeys.parse().unwrap());
+        assert_eq!(app.settings_stamp, file_stamp(&settings::settings_path()));
 
         saved.recording_fps = 25;
         let mut invalid = saved.clone();
@@ -1450,6 +1502,7 @@ mod tests {
             app.refresh_hotkeys();
             assert_eq!(app.hotkeys.bindings(), &saved.hotkeys);
             assert_eq!(settings::load_settings(), saved);
+            assert_eq!(app.settings_stamp, file_stamp(&settings::settings_path()));
         }
         log::logger().flush();
         let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
@@ -5104,6 +5157,22 @@ mod tests {
         let stamp_b = file_stamp(&file).expect("updated file must have stamp");
         assert_ne!(stamp_a, stamp_b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_worker_reuses_one_thread_and_shutdown_is_idempotent() {
+        let mut worker = SaveWorker::default();
+        let (report, threads) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let report = report.clone();
+            assert!(worker.enqueue(move || report.send(std::thread::current().id()).unwrap()));
+        }
+        let worker_id = worker.join.as_ref().unwrap().thread().id();
+        assert_ne!(worker_id, std::thread::current().id());
+        worker.shutdown();
+        worker.shutdown();
+        assert!(worker.sender.is_none() && worker.join.is_none());
+        assert_eq!(threads.try_iter().collect::<Vec<_>>(), [worker_id; 2]);
     }
 
     #[test]

@@ -25,6 +25,9 @@ class MergeGateTests(unittest.TestCase):
         self.assertFalse(job.get("continue-on-error"))
         self.assertFalse(job["strategy"]["fail-fast"])
         self.assertEqual(job["strategy"]["matrix"]["shard"], list(range(8)))
+        self.assertIn({"shard": "windows"}, job["strategy"]["matrix"]["include"])
+        self.assertIn("windows-latest", job["runs-on"])
+        self.assertIn("capture_window_hwnd", job["env"]["WINDOWS_MUTANTS"])
         steps = job["steps"]
         self.assertEqual(steps[0]["with"]["fetch-depth"], 0)
         run = next(s for s in steps if "cargo mutants " in s.get("run", ""))
@@ -33,6 +36,8 @@ class MergeGateTests(unittest.TestCase):
         self.assertIn('git diff --no-color "$BASE_SHA" HEAD', run["run"])
         self.assertIn('--in-diff "$RUNNER_TEMP/changes.diff"', run["run"])
         self.assertIn('--shard "$SHARD/8"', run["run"])
+        self.assertIn('--re "$WINDOWS_MUTANTS"', run["run"])
+        self.assertIn('--exclude-re "$WINDOWS_MUTANTS"', run["run"])
         self.assertFalse(run.get("continue-on-error"))
 
     def test_gate_requires_every_job(self) -> None:

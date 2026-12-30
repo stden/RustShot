@@ -507,6 +507,14 @@ fn validate_window_capture_rect(
     Ok((width, height, width_i32, height_i32, byte_len))
 }
 
+#[cfg(any(windows, test))]
+fn validate_window_scanlines(read: i32, requested: i32) -> Result<(), String> {
+    if read != requested {
+        return Err("GetDIBits failed to read window pixels".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::RgbaImage, String> {
@@ -602,9 +610,7 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
         let _ = DeleteDC(hdc_mem);
         let _ = ReleaseDC(None, hdc_screen);
 
-        if scan_lines != height_i32 {
-            return Err("GetDIBits failed to read window pixels".to_string());
-        }
+        validate_window_scanlines(scan_lines, height_i32)?;
 
         // SAFETY: `GetDIBits` confirmed all `height_i32` scanlines of 32-bpp BGRA
         // (`byte_len` bytes) were written into `pixels`.
@@ -4056,6 +4062,17 @@ mod tests {
         let err = ensure_parent_directory(&blocker.join("shot.png")).unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(err.starts_with("Failed to create directory:"), "{err}");
+    }
+
+    #[test]
+    fn window_capture_requires_all_requested_scanlines() {
+        assert_eq!(validate_window_scanlines(2, 2), Ok(()));
+        for read in [-1, 0, 1, 3] {
+            assert_eq!(
+                validate_window_scanlines(read, 2).unwrap_err(),
+                "GetDIBits failed to read window pixels"
+            );
+        }
     }
 
     #[test]

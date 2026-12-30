@@ -1274,9 +1274,7 @@ fn draw_overlay_primitives(
                 RED_CROSSHAIR,
             );
         }
-        if cx < buf_w {
-            fill_overlay_column(buffer, buf_w, buf_h, packed_len, src_w, cx, RED_CROSSHAIR);
-        }
+        fill_overlay_column(buffer, buf_w, buf_h, packed_len, src_w, cx, RED_CROSSHAIR);
     }
 }
 
@@ -1458,9 +1456,7 @@ pub fn update_selection_overlay_frame(
         if cy < buf_h {
             restore_overlay_row_span(buffer, buf_w, packed_background, src_w, cy, (0, buf_w));
         }
-        if cx < buf_w {
-            restore_overlay_column(buffer, buf_w, buf_h, packed_background, src_w, cx);
-        }
+        restore_overlay_column(buffer, buf_w, buf_h, packed_background, src_w, cx);
     }
 
     draw_overlay_primitives(
@@ -1614,7 +1610,12 @@ pub fn overlay_present_damage_rects(
             let mut columns = Vec::with_capacity(2);
             for x in [x, u] {
                 if x < buf_w {
-                    push_clamped_damage_rect(&mut columns, x, 0, x + 1, buf_h, buf_w, buf_h);
+                    columns.push(softbuffer::Rect {
+                        x: x as u32,
+                        y: 0,
+                        width: NonZeroU32::MIN,
+                        height: full_h,
+                    });
                 }
             }
             return columns;
@@ -1623,7 +1624,12 @@ pub fn overlay_present_damage_rects(
             let mut rows = Vec::with_capacity(2);
             for y in [y, v] {
                 if y < buf_h {
-                    push_clamped_damage_rect(&mut rows, 0, y, buf_w, y + 1, buf_w, buf_h);
+                    rows.push(softbuffer::Rect {
+                        x: 0,
+                        y: y as u32,
+                        width: full_w,
+                        height: NonZeroU32::MIN,
+                    });
                 }
             }
             return rows;
@@ -2990,24 +2996,24 @@ fn screen_layout_metadata(screen: &Screen) -> (i32, i32, u32, u32, f32, bool) {
     )
 }
 
-/// Capture per-item work concurrently when multiple monitors are present,
-/// preserving input order and avoiding thread-spawn overhead on 0 or 1 items.
-fn capture_many_parallel<T: Sync, R: Send>(
-    items: &[T],
-    capture: impl Fn(&T) -> R + Sync,
-) -> Vec<R> {
-    if items.len() <= 1 {
-        return items.iter().map(capture).collect();
+/// Defer a single monitor to ordinary capture. Otherwise hand only the native
+/// identifiers to worker threads and keep each result at its original index.
+#[cfg(any(windows, test))]
+fn pre_capture_monitors<R: Send>(
+    handles: impl ExactSizeIterator<Item = isize>,
+    capture: impl Fn(isize) -> R + Sync,
+) -> Vec<Option<R>> {
+    if handles.len() <= 1 {
+        return Vec::new();
     }
     let capture_ref = &capture;
     std::thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .iter()
-            .map(|item| scope.spawn(move || capture_ref(item)))
+        let workers: Vec<_> = handles
+            .map(|handle| scope.spawn(move || capture_ref(handle)))
             .collect();
-        handles
+        workers
             .into_iter()
-            .map(|handle| handle.join().expect("monitor capture thread panicked"))
+            .map(|worker| Some(worker.join().expect("monitor capture thread panicked")))
             .collect()
     })
 }
@@ -3024,21 +3030,12 @@ fn capture_monitors_for_selection() -> Result<(Vec<MonitorCapture>, Vec<Screen>,
     let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
     let screen_infos: Vec<_> = screens.iter().map(screen_layout_metadata).collect();
     #[cfg(windows)]
-    let mut pre_captured: Vec<Option<Result<Win32PackedScreenCapture, String>>> =
-        if screens.len() > 1 {
-            let handles: Vec<isize> = screens
-                .iter()
-                .map(|screen| screen.display_info.raw_handle.0 as isize)
-                .collect();
-            capture_many_parallel(&handles, |&handle| {
-                capture_screen_packed_with_origin_win32(handle)
-            })
-            .into_iter()
-            .map(Some)
-            .collect()
-        } else {
-            Vec::new()
-        };
+    let mut pre_captured = pre_capture_monitors(
+        screens
+            .iter()
+            .map(|screen| screen.display_info.raw_handle.0 as isize),
+        capture_screen_packed_with_origin_win32,
+    );
 
     let (monitor_captures, kept_indices, initial_active) = collect_monitor_captures_with(
         &screen_infos,
@@ -4939,6 +4936,21 @@ mod tests {
         // resolves it in time to scale the last screen's gap from 30 to 60.
         assert_eq!(layouts[2].physical_x, 50);
         assert_eq!(layouts[3].physical_x, 180);
+    }
+
+    #[test]
+    fn fallback_revisits_incomplete_screens_when_the_primary_is_last() {
+        // The first screen needs the second screen's Y coordinate. Resolving
+        // the second screen must leave the primary anchored and one Y pending.
+        let layouts = build_physical_screen_layouts(&[
+            screen_layout((200, 10, 50, 50), (50, 50), false),
+            screen_layout((50, 200, 70, 100), (70, 100), false),
+            screen_layout((0, 0, 100, 100), (100, 100), true),
+        ])
+        .unwrap();
+        assert_eq!((layouts[0].physical_x, layouts[0].physical_y), (200, 10));
+        assert_eq!((layouts[1].physical_x, layouts[1].physical_y), (50, 200));
+        assert_eq!((layouts[2].physical_x, layouts[2].physical_y), (0, 0));
     }
 
     // --- fallback_physical_x tests ---
@@ -8209,6 +8221,69 @@ mod tests {
     }
 
     #[test]
+    fn overlay_column_rows_matches_pixel_bounds_for_partial_rows() {
+        // Include zero strides and unequal final rows in both orientations.
+        for src_w in 0..=4 {
+            for buf_w in 0..=4 {
+                for src_len in 0..=13 {
+                    for dst_len in 0..=13 {
+                        for x in 0..=5 {
+                            let expected = (0..4)
+                                .filter(|y| {
+                                    x < src_w
+                                        && x < buf_w
+                                        && y * src_w + x < src_len
+                                        && y * buf_w + x < dst_len
+                                })
+                                .count();
+                            assert_eq!(
+                                overlay_column_rows((src_w, src_len), (buf_w, dst_len), 4, x),
+                                expected,
+                                "column {x}, source {src_len}/{src_w}, destination {dst_len}/{buf_w}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(overlay_column_rows((4, 20), (4, 20), 0, 0), 0);
+    }
+
+    #[test]
+    fn crosshair_moves_respect_partial_rows_and_leave_surface_tail_untouched() {
+        let background: Vec<_> = (1..=24).collect();
+        let mut storage = [0xDEADBEEF; 24];
+        for len in [2, 13, 22] {
+            let mut damage = OverlayDamage::default();
+            let frame = &mut storage[1..=len];
+            frame.fill(0xDEADBEEF);
+            for pos in [(0, 1), (4, 1), (3, 3), (0, 3), (0, 0), (2, 2), (5, 0)] {
+                update_selection_overlay_frame(
+                    frame,
+                    5,
+                    3,
+                    &background,
+                    6,
+                    None,
+                    Some(pos),
+                    &mut damage,
+                );
+                for (i, &pixel) in frame.iter().enumerate() {
+                    let (x, y) = (i % 5, i / 5);
+                    let expected = if y >= 3 {
+                        0xDEADBEEF
+                    } else if x == pos.0 as usize || y == pos.1 as usize {
+                        0xFF0000
+                    } else {
+                        background[y * 6 + x]
+                    };
+                    assert_eq!(pixel, expected, "cursor {pos:?}, index {i}, size {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn crosshair_axis_motion_leaves_the_stationary_line_untouched() {
         let bg = [7; 20];
         for (next, sentinel) in [((3, 1), 5), ((1, 3), 1)] {
@@ -8282,6 +8357,7 @@ mod tests {
         );
         assert_eq!(bounds(OverlayPlatform::Windows, (4, 1)), [(0, 1, 20, 3)]);
         assert_eq!(bounds(OverlayPlatform::Other, (-1, 3)), [(4, 0, 1, 10)]);
+        assert_eq!(bounds(OverlayPlatform::Other, (20, 3)), [(4, 0, 1, 10)]);
         assert_eq!(bounds(OverlayPlatform::Other, (4, 10)), [(0, 3, 20, 1)]);
     }
 
@@ -8956,6 +9032,10 @@ mod tests {
         #[test]
         fn overlay_resizes_each_surface_and_cancels_on_close() {
             with_overlay(|active, mut app, first, second| {
+                assert_eq!(
+                    app.redraw_scheduler.monitor_intervals.len(),
+                    app.monitor_count()
+                );
                 let size = |width| WindowEvent::Resized(PhysicalSize::new(width, 10));
                 for _ in 0..2 {
                     app.window_event(active, first, size(11));
@@ -9767,13 +9847,44 @@ mod tests {
     }
 
     #[test]
-    fn capture_many_parallel_preserves_order_and_handles_empty_and_single() {
-        assert!(capture_many_parallel::<i32, i32>(&[], |x| *x * 2).is_empty());
-        assert_eq!(capture_many_parallel(&[7], |x| *x * 3), vec![21]);
-        let items = [10, 20, 30, 40];
-        assert_eq!(
-            capture_many_parallel(&items, |x| *x + 1),
-            vec![11, 21, 31, 41]
-        );
+    fn redraw_interval_changes_apply_to_the_next_drained_batch() {
+        let now = Instant::now();
+        let default = Duration::from_millis(16);
+        let fast = Duration::from_millis(5);
+        let mut scheduler = OverlayRedrawScheduler::new(default);
+        scheduler.set_monitor_interval(2, fast);
+        scheduler.set_monitor_interval(0, default);
+        scheduler.mark_dirty(2);
+        assert_eq!(scheduler.take_due(now), [2]);
+        scheduler.mark_dirty(2);
+        scheduler.set_monitor_interval(2, default);
+        scheduler.mark_dirty(5);
+        assert_eq!(scheduler.deadline(), Some(now + fast));
+        assert!(scheduler
+            .take_due(now + fast - Duration::from_nanos(1))
+            .is_empty());
+        assert_eq!(scheduler.take_due(now + fast), [2, 5]);
+        scheduler.mark_dirty(0);
+        assert_eq!(scheduler.deadline(), Some(now + fast + default));
+    }
+
+    #[test]
+    fn pre_capture_monitors_defers_single_and_preserves_failed_slots() {
+        let caller = std::thread::current().id();
+        for handles in [&[][..], &[7][..]] {
+            let deferred = pre_capture_monitors(handles.iter().copied(), |_| {
+                panic!("a lone monitor uses ordinary capture")
+            });
+            assert!(deferred.is_empty());
+        }
+        let captures = pre_capture_monitors([10, 20, 30].into_iter(), |x| {
+            assert_ne!(std::thread::current().id(), caller);
+            if x == 20 {
+                Err("offline")
+            } else {
+                Ok(x)
+            }
+        });
+        assert_eq!(captures, [Some(Ok(10)), Some(Err("offline")), Some(Ok(30))]);
     }
 }

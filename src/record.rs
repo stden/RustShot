@@ -489,6 +489,16 @@ fn rgba_to_bgra_bottom_up_padded_into(
     Ok(())
 }
 
+// The full-frame converter advances both buffers by the destination stride.
+fn can_convert_full_frame(
+    (src_width, src_height): (u32, u32),
+    (dst_width, dst_height): (u32, u32),
+    available: usize,
+    required: usize,
+) -> bool {
+    src_width == dst_width && src_height >= dst_height && available >= required
+}
+
 /// Convert a `src_width × src_height` top-down RGBA buffer into a
 /// `dst_width × dst_height` bottom-up BGRA buffer, placing the source image at
 /// the visual top-left and padding any extra right/bottom pixels with opaque black.
@@ -505,8 +515,12 @@ pub fn rgba_region_to_bgra_bottom_up_into(
     else {
         return;
     };
-    // The full-frame converter advances both buffers by the destination stride.
-    if src_width == dst_width && copy_h == dst_height as usize && rgba.len() >= total_dst_bytes {
+    if can_convert_full_frame(
+        (src_width, src_height),
+        (dst_width, dst_height),
+        rgba.len(),
+        total_dst_bytes,
+    ) {
         rgba_to_bgra_bottom_up_into(rgba, out, dst_width, dst_height);
         return;
     }
@@ -982,31 +996,27 @@ fn capture_recording_area(
 
 /// RAII guard raising Windows multimedia timer resolution to `period_ms`
 /// while a recording loop is active so `recv_timeout` sleeps stay accurate.
-#[cfg(windows)]
-struct TimerPeriodGuard {
-    period_ms: Option<u32>,
+#[cfg(any(windows, test))]
+struct TimerPeriodGuard<F: Fn(u32)> {
+    period_ms: u32,
+    release: F,
 }
 
-#[cfg(windows)]
-impl TimerPeriodGuard {
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    unsafe fn request(period_ms: u32) -> Self {
-        use windows::Win32::Media::{timeBeginPeriod, TIMERR_NOERROR};
-        let active = timeBeginPeriod(period_ms) == TIMERR_NOERROR;
-        Self {
-            period_ms: active.then_some(period_ms),
+#[cfg(any(windows, test))]
+impl<F: Fn(u32)> TimerPeriodGuard<F> {
+    fn request(period_ms: u32, begin: impl FnOnce(u32) -> bool, release: F) -> Option<Self> {
+        if begin(period_ms) {
+            Some(Self { period_ms, release })
+        } else {
+            None
         }
     }
 }
 
-#[cfg(windows)]
-impl Drop for TimerPeriodGuard {
+#[cfg(any(windows, test))]
+impl<F: Fn(u32)> Drop for TimerPeriodGuard<F> {
     fn drop(&mut self) {
-        if let Some(period_ms) = self.period_ms.take() {
-            unsafe {
-                let _ = windows::Win32::Media::timeEndPeriod(period_ms);
-            }
-        }
+        (self.release)(self.period_ms);
     }
 }
 
@@ -1208,7 +1218,14 @@ unsafe fn wmf_record(
         }
     }
 
-    let _timer_period = TimerPeriodGuard::request(1);
+    use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod, TIMERR_NOERROR};
+    let _timer_period = TimerPeriodGuard::request(
+        1,
+        |ms| timeBeginPeriod(ms) == TIMERR_NOERROR,
+        |ms| {
+            let _ = timeEndPeriod(ms);
+        },
+    );
     let gdi_capturer =
         GdiRegionCapturer::new(screen.display_info.raw_handle.0 as isize, region).ok();
     let mut scratch_bgra = Vec::new();
@@ -1374,6 +1391,38 @@ where
 mod tests {
     use super::*;
     use crate::selection::test_region;
+
+    #[test]
+    fn timer_period_is_released_once_only_when_acquired() {
+        let releases = std::cell::Cell::new(0);
+        for granted in [false, true] {
+            let guard = TimerPeriodGuard::request(
+                2,
+                |period| {
+                    assert_eq!(period, 2);
+                    granted
+                },
+                |period| {
+                    assert_eq!(period, 2);
+                    releases.set(releases.get() + 1);
+                },
+            );
+            assert_eq!(releases.get(), 0);
+            assert_eq!(guard.is_some(), granted);
+            drop(guard);
+            assert_eq!(releases.get(), i32::from(granted));
+        }
+    }
+
+    #[test]
+    fn rgba_fast_path_requires_matching_stride_and_enough_complete_rows() {
+        let fits = |src, len| can_convert_full_frame(src, (3, 2), len, 24);
+        assert!(fits((3, 2), 24));
+        assert!(fits((3, 3), 36));
+        assert!(!fits((4, 2), 32));
+        assert!(!fits((3, 1), 24));
+        assert!(!fits((3, 2), 23));
+    }
 
     #[test]
     fn recording_frame_padding_preserves_odd_capture_pixels() {

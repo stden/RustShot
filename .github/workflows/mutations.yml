@@ -12,17 +12,24 @@ permissions:
 jobs:
   mutations:
     name: Mutation tests (shard ${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.shard == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    env:
+      # cargo-mutants also discovers functions behind cfg(windows) on Linux.
+      # Run those on Windows and use the exact complement for the Linux shards.
+      WINDOWS_MUTANTS: '^src/(gdi|settings_dialog)\.rs:|\b(capture_window_hwnd|capture_screen_packed(_with_origin)?_win32|flush_pending_win32_messages|capture_recording_area|GdiRegionCapturer|MfGuard|CoGuard|SamplePool|quoted_autorun_command|setup_autorun(_in_key)?|remove_autorun(_in_key)?)\b'
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        include:
+          - shard: windows
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Install X11 and GTK dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -43,6 +50,9 @@ jobs:
             dbus \
             xauth \
             xvfb
+      - name: Install FFmpeg for Windows recording tests
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --yes --no-progress
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
@@ -62,8 +72,13 @@ jobs:
             git diff --no-color "$BASE_SHA" HEAD -- '*.rs' > "$RUNNER_TEMP/changes.diff"
             args+=(--in-diff "$RUNNER_TEMP/changes.diff")
           fi
-          xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" \
-            cargo mutants --timeout 60 --jobs 4 --no-shuffle --shard "$SHARD/8" "${args[@]}"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cargo mutants --timeout 120 --in-place --no-shuffle --re "$WINDOWS_MUTANTS" "${args[@]}"
+          else
+            xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" \
+              cargo mutants --timeout 60 --jobs 4 --no-shuffle --shard "$SHARD/8" \
+              --exclude-re "$WINDOWS_MUTANTS" "${args[@]}"
+          fi
       - name: Upload mutation results
         if: always()
         uses: actions/upload-artifact@v7

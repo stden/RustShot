@@ -76,27 +76,50 @@ unsafe fn shuffle_rgba_bytes_ssse3(
     offset
 }
 
-/// Dispatch the largest runtime-supported byte-shuffle loop across aligned
-/// 4-byte pixel chunks and return the number of bytes already transformed.
+/// Number of complete pixels to process with each instruction set, in order.
+/// The remaining pixels use the scalar path.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn vector_prefixes(pixels: usize, avx2: bool, ssse3: bool) -> (usize, usize) {
+    let wide = if avx2 { pixels / 8 * 8 } else { 0 };
+    let narrow = if ssse3 { (pixels - wide) / 4 * 4 } else { 0 };
+    (wide, narrow)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn native_prefixes(pixels: usize) -> (usize, usize) {
+    vector_prefixes(
+        pixels,
+        std::arch::is_x86_feature_detected!("avx2"),
+        std::arch::is_x86_feature_detected!("ssse3"),
+    )
+}
+
+/// Return the number of complete pixels transformed by the vector kernels.
+/// The caller supplies four bytes per pixel, either in place or in disjoint buffers.
 #[inline]
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 unsafe fn dispatch_shuffle_rgba_bytes(
     dst: *mut u8,
     src: Option<*const u8>,
-    byte_len: usize,
+    pixels: usize,
     mask: [u8; 16],
     alpha_or: [u8; 4],
 ) -> usize {
-    let mut offset = 0usize;
-    if byte_len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+    let (wide, narrow) = native_prefixes(pixels);
+    let byte_len = pixels * 4;
+    let mut offset = 0;
+    if wide != 0 {
         offset = shuffle_rgba_bytes_avx2(dst, src, byte_len, mask, alpha_or);
     }
-    if offset + 16 <= byte_len && std::arch::is_x86_feature_detected!("ssse3") {
+    if narrow != 0 {
         let tail_src = src.map(|ptr| ptr.add(offset));
         offset +=
             shuffle_rgba_bytes_ssse3(dst.add(offset), tail_src, byte_len - offset, mask, alpha_or);
     }
-    offset
+    debug_assert_eq!(offset / 4, wide + narrow);
+    offset / 4
 }
 
 // Each lane contains four RGBA pixels. Keep twelve RGB bytes and zero the last word.
@@ -140,45 +163,47 @@ unsafe fn rgb_ssse3(dst: *mut u8, rgba: &[u8]) -> usize {
 /// Drop alpha for JPEG without overwriting the end of the exact-size output.
 pub(crate) fn rgba_to_rgb_bytes(rgba: &[u8]) -> Vec<u8> {
     let pixels = rgba.as_chunks::<4>().0;
-    let len = pixels.len() * 3;
-    let mut rgb = Vec::with_capacity(len);
+    let mut rgb = Vec::<[u8; 3]>::with_capacity(pixels.len());
+    let out = &mut rgb.spare_capacity_mut()[..pixels.len()];
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let done = {
+        let (wide, narrow) = native_prefixes(pixels.len());
+        let (avx, rest) = pixels.split_at(wide);
+        let (ssse, _) = rest.split_at(narrow);
         let mut n = 0;
-        if pixels.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 is available and the fresh allocation holds all RGB triples.
-            n = unsafe { rgb_avx2(rgb.as_mut_ptr(), rgba) };
+        if !avx.is_empty() {
+            // SAFETY: The plan requires AVX2 and the allocation holds one RGB triple per pixel.
+            n = unsafe { rgb_avx2(out.as_mut_ptr().cast(), avx.as_flattened()) };
         }
-        if pixels.len() - n >= 4 && std::arch::is_x86_feature_detected!("ssse3") {
-            // SAFETY: SSSE3 is available. Advance both buffers by n complete pixels.
-            n += unsafe { rgb_ssse3(rgb.as_mut_ptr().add(n * 3), &rgba[n * 4..]) };
+        if !ssse.is_empty() {
+            // SAFETY: The SSSE3 slice follows the AVX2 prefix in both buffers.
+            n += unsafe { rgb_ssse3(out[n..].as_mut_ptr().cast(), ssse.as_flattened()) };
         }
+        debug_assert_eq!(n, wide + narrow);
         n
     };
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let done = 0;
 
-    let tail = &mut rgb.spare_capacity_mut()[done * 3..len];
-    for (dst, &[r, g, b, _]) in tail.as_chunks_mut::<3>().0.iter_mut().zip(&pixels[done..]) {
-        *dst = [r, g, b].map(MaybeUninit::new);
+    for (dst, &[r, g, b, _]) in out[done..].iter_mut().zip(&pixels[done..]) {
+        dst.write([r, g, b]);
     }
-    // SAFETY: The SIMD prefix and scalar tail together initialize exactly len bytes.
-    unsafe { rgb.set_len(len) };
-    rgb
+    // SAFETY: The vector prefix and scalar tail initialize one triple per complete pixel.
+    unsafe { rgb.set_len(pixels.len()) };
+    rgb.into_flattened()
 }
 
 /// Convert BGRA pixel bytes to RGBA in place, ignoring any incomplete trailing pixel.
 pub(crate) fn bgra_to_rgba(pixels: &mut [u8]) {
-    let byte_len = (pixels.len() / 4) * 4;
+    let pixels = pixels.as_chunks_mut::<4>().0;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let handled = {
-        // SAFETY: `handled <= byte_len <= pixels.len()`, reading/writing in place via a single
-        // mutable pointer across valid 4-byte pixel bounds.
+        // SAFETY: The slice contains complete pixels, converted in place.
         unsafe {
             dispatch_shuffle_rgba_bytes(
-                pixels.as_mut_ptr(),
+                pixels.as_mut_ptr().cast(),
                 None,
-                byte_len,
+                pixels.len(),
                 SWIZZLE_SWAP_RB,
                 ALPHA_ZERO,
             )
@@ -187,23 +212,22 @@ pub(crate) fn bgra_to_rgba(pixels: &mut [u8]) {
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let handled = 0;
 
-    for chunk in pixels[handled..byte_len].as_chunks_mut::<4>().0 {
+    for chunk in &mut pixels[handled..] {
         chunk.swap(0, 2);
     }
 }
 
 /// Convert GDI BGRA pixel bytes to opaque RGBA in place, forcing alpha to 255.
 pub(crate) fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
-    let byte_len = (pixels.len() / 4) * 4;
+    let pixels = pixels.as_chunks_mut::<4>().0;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let handled = {
-        // SAFETY: `handled <= byte_len <= pixels.len()`, reading/writing in place via a single
-        // mutable pointer across valid 4-byte pixel bounds.
+        // SAFETY: The slice contains complete pixels, converted in place.
         unsafe {
             dispatch_shuffle_rgba_bytes(
-                pixels.as_mut_ptr(),
+                pixels.as_mut_ptr().cast(),
                 None,
-                byte_len,
+                pixels.len(),
                 SWIZZLE_SWAP_RB,
                 ALPHA_OPAQUE,
             )
@@ -212,7 +236,7 @@ pub(crate) fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let handled = 0;
 
-    for pixel in pixels[handled..byte_len].as_chunks_mut::<4>().0 {
+    for pixel in &mut pixels[handled..] {
         *pixel = [pixel[2], pixel[1], pixel[0], 255];
     }
 }
@@ -220,16 +244,16 @@ pub(crate) fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
 /// Convert one top-down RGBA row into a BGRA destination row.
 #[inline]
 pub(crate) fn rgba_row_to_bgra(source: &[u8], destination: &mut [u8]) {
-    let pixel_count = source.len().min(destination.len()) / 4;
-    let byte_len = pixel_count * 4;
+    let source = source.as_chunks::<4>().0;
+    let destination = destination.as_chunks_mut::<4>().0;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let handled = {
-        // SAFETY: Both `source` and `destination` contain at least `byte_len` bytes and cannot alias.
+        // SAFETY: Both slices have at least the shared number of pixels and cannot alias.
         unsafe {
             dispatch_shuffle_rgba_bytes(
-                destination.as_mut_ptr(),
-                Some(source.as_ptr()),
-                byte_len,
+                destination.as_mut_ptr().cast(),
+                Some(source.as_ptr().cast()),
+                source.len().min(destination.len()),
                 SWIZZLE_SWAP_RB,
                 ALPHA_ZERO,
             )
@@ -238,12 +262,7 @@ pub(crate) fn rgba_row_to_bgra(source: &[u8], destination: &mut [u8]) {
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let handled = 0;
 
-    for (src, dst) in source[handled..byte_len].as_chunks::<4>().0.iter().zip(
-        destination[handled..byte_len]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut(),
-    ) {
+    for (src, dst) in source[handled..].iter().zip(&mut destination[handled..]) {
         *dst = [src[2], src[1], src[0], src[3]];
     }
 }
@@ -258,17 +277,16 @@ pub(crate) fn pack_rgba_to_softbuffer(rgba: &[u8]) -> Vec<u32> {
         target_endian = "little"
     ))]
     let written_pixels = {
-        let byte_len = pixel_count * 4;
         // SAFETY: Little-endian `0x00RRGGBB` has byte layout `[B, G, R, 0]`; `out` has capacity
-        // for `pixel_count` `u32` elements (`byte_len` bytes).
+        // for `pixel_count` `u32` elements.
         unsafe {
             dispatch_shuffle_rgba_bytes(
                 out.as_mut_ptr().cast::<u8>(),
                 Some(rgba.as_ptr()),
-                byte_len,
+                pixel_count,
                 SWIZZLE_SWAP_RB_ZERO_ALPHA,
                 ALPHA_ZERO,
-            ) / 4
+            )
         }
     };
     #[cfg(not(all(
@@ -282,7 +300,7 @@ pub(crate) fn pack_rgba_to_softbuffer(rgba: &[u8]) -> Vec<u32> {
         .iter_mut()
         .zip(src_pixels[written_pixels..pixel_count].iter())
     {
-        *dst = MaybeUninit::new(((r as u32) << 16) | ((g as u32) << 8) | (b as u32));
+        dst.write(u32::from_be_bytes([0, r, g, b]));
     }
 
     // SAFETY: All `pixel_count` elements (`0..written_pixels` via SIMD, rest via scalar loop) were initialized.
@@ -304,17 +322,16 @@ pub(crate) fn unpack_packed_row_to_opaque_rgba(
         target_endian = "little"
     ))]
     let written_pixels = {
-        let byte_len = pixel_count * 4;
         // SAFETY: Little-endian `[u32]` (`0x??RRGGBB`) stores bytes `[B, G, R, ??]`, and `dst_row`
-        // holds `MaybeUninit<[u8; 4]>` with matching alignment >= 1 and byte capacity `byte_len`.
+        // holds at least `pixel_count` four-byte slots.
         unsafe {
             dispatch_shuffle_rgba_bytes(
                 dst_row.as_mut_ptr().cast::<u8>(),
                 Some(src_row.as_ptr().cast::<u8>()),
-                byte_len,
+                pixel_count,
                 SWIZZLE_SWAP_RB_ZERO_ALPHA,
                 ALPHA_OPAQUE,
-            ) / 4
+            )
         }
     };
     #[cfg(not(all(
@@ -327,12 +344,8 @@ pub(crate) fn unpack_packed_row_to_opaque_rgba(
         .iter_mut()
         .zip(src_row[written_pixels..pixel_count].iter())
     {
-        *dst_px = [
-            MaybeUninit::new((px >> 16) as u8),
-            MaybeUninit::new((px >> 8) as u8),
-            MaybeUninit::new(px as u8),
-            MaybeUninit::new(255),
-        ];
+        let [_, r, g, b] = px.to_be_bytes();
+        *dst_px = [r, g, b, 255].map(MaybeUninit::new);
     }
 }
 
@@ -359,6 +372,94 @@ mod tests {
                 (a << 24) | (r << 16) | (g << 8) | b
             })
             .collect()
+    }
+
+    #[test]
+    fn vector_prefixes_follow_cpu_support_and_complete_pixel_blocks() {
+        for pixels in 0..=65 {
+            for avx2 in [false, true] {
+                for ssse3 in [false, true] {
+                    let (wide, narrow) = vector_prefixes(pixels, avx2, ssse3);
+                    assert_eq!(wide, if avx2 { pixels - pixels % 8 } else { 0 });
+                    let remaining = pixels - wide;
+                    assert_eq!(narrow, if ssse3 { remaining - remaining % 4 } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn native_shuffle_processes_every_available_block_and_leaves_the_tail_untouched() {
+        let input = sample_bytes(129);
+        for count in 0..=32 {
+            let (wide, narrow) = vector_prefixes(
+                count,
+                std::arch::is_x86_feature_detected!("avx2"),
+                std::arch::is_x86_feature_detected!("ssse3"),
+            );
+            let mut actual = [0xA5; 130];
+            let mut expected = actual;
+            for i in 0..wide + narrow {
+                let j = 1 + 4 * i;
+                expected[j..j + 4].copy_from_slice(&[input[j + 2], input[j + 1], input[j], 255]);
+            }
+            // SAFETY: Both unaligned buffers contain at least count complete, disjoint pixels.
+            let written = unsafe {
+                dispatch_shuffle_rgba_bytes(
+                    actual[1..].as_mut_ptr(),
+                    Some(input[1..].as_ptr()),
+                    count,
+                    SWIZZLE_SWAP_RB,
+                    ALPHA_OPAQUE,
+                )
+            };
+            assert_eq!(written, wide + narrow);
+            assert_eq!(actual, expected, "pixels {count}");
+        }
+    }
+
+    #[test]
+    fn row_conversion_respects_the_shorter_slice_and_unaligned_partial_pixels() {
+        let input = sample_bytes(101);
+        for src_len in 0..=100 {
+            for dst_len in [0, 3, 4, 15, 16, 17, 31, 32, 33, 47, 48, 65, 100] {
+                let src = &input[1..][..src_len];
+                let mut output = [0xA5; 102];
+                let mut expected = output;
+                for i in 0..src_len.min(dst_len) / 4 {
+                    let j = 4 * i;
+                    expected[1 + j..5 + j].copy_from_slice(&[
+                        src[j + 2],
+                        src[j + 1],
+                        src[j],
+                        src[j + 3],
+                    ]);
+                }
+                rgba_row_to_bgra(src, &mut output[1..][..dst_len]);
+                assert_eq!(output, expected, "source {src_len}, destination {dst_len}");
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_preserves_destination_pixels_outside_the_shared_range() {
+        let input = sample_packed(34);
+        for src_len in 0..=33 {
+            for dst_len in 0..=33 {
+                let mut out = [[MaybeUninit::new(0xA5); 4]; 35];
+                let src = &input[1..][..src_len];
+                unpack_packed_row_to_opaque_rgba(src, &mut out[1..][..dst_len]);
+                // SAFETY: All bytes start initialized, and the conversion writes only initialized bytes.
+                let got = out.map(|pixel| pixel.map(|byte| unsafe { byte.assume_init() }));
+                let mut expected = [[0xA5; 4]; 35];
+                for i in 0..src_len.min(dst_len) {
+                    let [_, r, g, b] = src[i].to_be_bytes();
+                    expected[1 + i] = [r, g, b, 255];
+                }
+                assert_eq!(got, expected, "source {src_len}, destination {dst_len}");
+            }
+        }
     }
 
     #[test]
@@ -470,13 +571,14 @@ mod tests {
 
             // 5. unpack_packed_row_to_opaque_rgba
             let packed_src = sample_packed(count);
-            let mut dst_buf: Vec<u8> = Vec::with_capacity(aligned_len);
-            let spare = dst_buf.spare_capacity_mut().as_chunks_mut::<4>().0;
-            unpack_packed_row_to_opaque_rgba(&packed_src, &mut spare[..count]);
-            // SAFETY: All `count` pixels were initialized by unpack_packed_row_to_opaque_rgba.
-            unsafe {
-                dst_buf.set_len(aligned_len);
-            }
+            let mut output = vec![[MaybeUninit::new(0xA5); 4]; count];
+            unpack_packed_row_to_opaque_rgba(&packed_src, &mut output);
+            // SAFETY: Even a missed write leaves initialized sentinel bytes.
+            let dst_buf: Vec<_> = output
+                .into_iter()
+                .flatten()
+                .map(|b| unsafe { b.assume_init() })
+                .collect();
             let exp_unpacked: Vec<u8> = packed_src
                 .iter()
                 .flat_map(|&px| [(px >> 16) as u8, (px >> 8) as u8, px as u8, 255])
