@@ -21,7 +21,11 @@ jobs:
       - uses: jdx/mise-action@v3
         with:
           install: false
-      - run: mise x lean@4.30.0 rtk@1.3.0 -- mise run test:lean
+      - name: Check Lean models and proofs
+        run: |
+          for source in formal/*.lean; do
+            mise x lean@4.30.0 -- lean -DwarningAsError=true "$source"
+          done
 
   rag-knowledge:
     name: RAG knowledge base
