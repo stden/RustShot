@@ -31,11 +31,20 @@ description = "Check all Cargo targets"
 run = "rtk cargo check --all-targets"
 
 [tasks.test]
-description = "Run the application and duplication detector tests"
+description = "Run RustShot, the patched screenshot library and the duplication detector tests"
 run = [
   "rtk cargo test",
+  "rtk cargo test -p screenshots --lib",
   "rtk cargo test --manifest-path tools/check_duplicates/Cargo.toml",
 ]
+
+[tasks."test:lean"]
+description = "Check the executable algorithm models and proofs with Lean 4"
+run = '''
+for source in formal/*.lean; do
+  rtk proxy lean -DwarningAsError=true "$source" || exit 1
+done
+'''
 
 [tasks.lint]
 description = "Check all targets and the duplication detector with Clippy"

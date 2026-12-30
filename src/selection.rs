@@ -524,20 +524,19 @@ fn build_physical_screen_layouts(
 }
 
 fn overlay_window_origin(
-    layout: &PhysicalScreenLayout,
+    input: &ScreenLayoutInput,
     scale_factor: f32,
-    preserve_native_origin: bool,
+    reconstructed: Option<&PhysicalScreenLayout>,
 ) -> (i32, i32) {
-    if preserve_native_origin {
-        // On X11, display-info divides native desktop coordinates by the
-        // shared scale factor. Restore them without moving the primary to 0,0.
-        return (
-            logical_to_physical(layout.logical_x, scale_factor),
-            logical_to_physical(layout.logical_y, scale_factor),
-        );
+    if let Some(layout) = reconstructed {
+        return (layout.physical_x, layout.physical_y);
     }
-
-    (layout.physical_x, layout.physical_y)
+    // On X11, display-info divides native coordinates by the shared scale.
+    // The monitors need not be adjacent or anchored at the primary.
+    (
+        logical_to_physical(input.logical_x, scale_factor),
+        logical_to_physical(input.logical_y, scale_factor),
+    )
 }
 
 #[allow(dead_code)]
@@ -953,7 +952,7 @@ fn set_overlay_pixel(
 ) {
     let src_pixel_idx = y.saturating_mul(src_w).saturating_add(x);
     let dst_idx = y.saturating_mul(buf_w).saturating_add(x);
-    if src_pixel_idx < packed_len && dst_idx < buffer.len() {
+    if x < src_w && x < buf_w && src_pixel_idx < packed_len && dst_idx < buffer.len() {
         buffer[dst_idx] = color;
     }
 }
@@ -969,7 +968,7 @@ fn restore_overlay_pixel(
 ) {
     let src_pixel_idx = y.saturating_mul(src_w).saturating_add(x);
     let dst_idx = y.saturating_mul(buf_w).saturating_add(x);
-    if src_pixel_idx < packed_background.len() && dst_idx < buffer.len() {
+    if x < src_w && x < buf_w && src_pixel_idx < packed_background.len() && dst_idx < buffer.len() {
         buffer[dst_idx] = packed_background[src_pixel_idx];
     }
 }
@@ -991,6 +990,8 @@ fn overlay_row_span(
         .saturating_add(x_start)
         .min(buffer_len);
     let span = x_end
+        .min(src_w)
+        .min(buf_w)
         .saturating_sub(x_start)
         .min(packed_len - src_start)
         .min(buffer_len - dst_start);
@@ -1191,6 +1192,18 @@ pub struct OverlayDamage {
     pub surface_size: Option<(usize, usize)>,
     pub start_pos: Option<(i32, i32)>,
     pub current_pos: Option<(i32, i32)>,
+}
+
+impl OverlayDamage {
+    /// Only age one contains the last presented frame. New and older buffers
+    /// need the full background and a full presentation.
+    fn for_buffer_age(self, age: u8) -> Self {
+        if age == 1 {
+            self
+        } else {
+            Self::default()
+        }
+    }
 }
 
 /// Incrementally update `buffer` by restoring only the pixels damaged in `damage`
@@ -1442,9 +1455,9 @@ pub fn overlay_present_damage_rects(
     rects
 }
 
-/// Render one selection overlay frame into `buffer` (`buf_w` × `buf_h`) from a
-/// pre-packed `0x00RRGGBB` background (`src_w` stride) and draw the active
-/// 3px cyan selection border or 1px red crosshair in `O(buf_w + buf_h)`.
+/// Copy the packed `0x00RRGGBB` background (`src_w` stride) and clear padding
+/// in `O(buf_w * buf_h)`. Drawing the 3px cyan border or 1px red crosshair
+/// then costs `O(buf_w + buf_h)`.
 pub fn render_selection_overlay_frame(
     buffer: &mut [u32],
     buf_w: usize,
@@ -1459,22 +1472,19 @@ pub fn render_selection_overlay_frame(
         return;
     }
 
+    // Resizing can leave uncovered rows or columns outside the captured image.
+    let frame_len = buf_w.saturating_mul(buf_h).min(buffer.len());
+    let buffer = &mut buffer[..frame_len];
     if buf_w == src_w {
-        let copy_len = buf_w
-            .saturating_mul(buf_h)
-            .min(buffer.len())
-            .min(packed_len);
+        let copy_len = frame_len.min(packed_len);
         buffer[..copy_len].copy_from_slice(&packed_background[..copy_len]);
+        buffer[copy_len..].fill(0);
     } else {
-        for y in 0..buf_h {
-            let src_row = y.saturating_mul(src_w);
-            let dst_row = y.saturating_mul(buf_w);
-            if src_row >= packed_len || dst_row >= buffer.len() {
-                break;
-            }
-            let row_len = buf_w.min(packed_len - src_row).min(buffer.len() - dst_row);
-            buffer[dst_row..dst_row + row_len]
-                .copy_from_slice(&packed_background[src_row..src_row + row_len]);
+        for (y, row) in buffer.chunks_mut(buf_w).enumerate() {
+            let src = y.saturating_mul(src_w).min(packed_len);
+            let len = row.len().min(src_w).min(packed_len - src);
+            row[..len].copy_from_slice(&packed_background[src..src + len]);
+            row[len..].fill(0);
         }
     }
 
@@ -1733,6 +1743,7 @@ fn draw_monitor_surface(
         );
     }
 
+    *damage = damage.for_buffer_age(buffer.age());
     let previous_damage = *damage;
     update_selection_overlay_frame(
         &mut buffer,
@@ -1755,8 +1766,6 @@ fn draw_monitor_surface(
     );
     if !damage_rects.is_empty() {
         let _ = buffer.present_with_damage(&damage_rects);
-    } else if buffer.age() == 0 {
-        let _ = buffer.present();
     }
 
     #[cfg(windows)]
@@ -2679,9 +2688,10 @@ where
         return Err(last_error);
     }
 
-    let layouts = if raw_captures
-        .iter()
-        .any(|(_, _, _, _, native_origin, _)| native_origin.is_none())
+    let layouts = if !preserve_native_origin
+        && raw_captures
+            .iter()
+            .any(|(_, _, _, _, native_origin, _)| native_origin.is_none())
     {
         Some(build_physical_screen_layouts(&layout_inputs)?)
     } else {
@@ -2693,9 +2703,9 @@ where
     for (idx, packed, phys_w, phys_h, native_origin, scale_factor) in raw_captures {
         let (origin_x, origin_y) = native_origin.unwrap_or_else(|| {
             overlay_window_origin(
-                &layouts.as_ref().unwrap()[idx],
+                &layout_inputs[idx],
                 scale_factor,
-                preserve_native_origin,
+                layouts.as_ref().map(|all| &all[idx]),
             )
         });
         monitor_captures.push(MonitorCapture {
@@ -2801,17 +2811,19 @@ fn capture_screen_at_cursor() -> Result<VirtualDesktopCapture, String> {
 
     let (packed_background, phys_w, phys_h) = capture_screen_packed(&screen)?;
 
-    let window_layout = build_physical_screen_layouts(&build_screen_layout_inputs(
+    let inputs = build_screen_layout_inputs(
         screens.iter().map(screen_layout_metadata),
         screen_index,
         (phys_w, phys_h),
-    )?)?
-    .into_iter()
-    .nth(screen_index)
-    .ok_or_else(|| "Selected screen does not have a layout".to_string())?;
-
-    let (origin_x, origin_y) =
-        overlay_window_origin(&window_layout, info.scale_factor, cfg!(target_os = "linux"));
+    )?;
+    let layouts = (!cfg!(target_os = "linux"))
+        .then(|| build_physical_screen_layouts(&inputs))
+        .transpose()?;
+    let (origin_x, origin_y) = overlay_window_origin(
+        &inputs[screen_index],
+        info.scale_factor,
+        layouts.as_ref().map(|all| &all[screen_index]),
+    );
 
     let local_layout = PhysicalScreenLayout {
         logical_x: info.x,
@@ -3847,6 +3859,22 @@ mod tests {
     }
 
     #[test]
+    fn x11_gapped_monitors_keep_native_origins_without_adjacency() {
+        let screens = [
+            (0, 0, 1920, 1080, 1.0, true),
+            (1921, 43, 1280, 1024, 1.0, false),
+        ];
+        let (captures, kept, active) =
+            collect_monitor_captures_with(&screens, Some((2000, 44)), true, |i| {
+                Ok((Vec::new(), screens[i].2, screens[i].3, None))
+            })
+            .unwrap();
+        assert_eq!(kept, [0, 1]);
+        assert_eq!(active, 1);
+        assert_eq!((captures[1].origin_x, captures[1].origin_y), (1921, 43));
+    }
+
+    #[test]
     fn overlay_window_origin_preserves_x11_primary_right_of_desktop_origin() {
         let inputs = build_screen_layout_inputs(
             [
@@ -3857,10 +3885,8 @@ mod tests {
             (1920, 1080),
         )
         .unwrap();
-        let layouts = build_physical_screen_layouts(&inputs).unwrap();
-
-        assert_eq!(overlay_window_origin(&layouts[1], 1.0, true), (1920, 0));
-        assert_eq!(overlay_window_origin(&layouts[0], 1.0, true), (0, 0));
+        assert_eq!(overlay_window_origin(&inputs[1], 1.0, None), (1920, 0));
+        assert_eq!(overlay_window_origin(&inputs[0], 1.0, None), (0, 0));
     }
 
     #[test]
@@ -3868,9 +3894,7 @@ mod tests {
         let inputs =
             build_screen_layout_inputs([(960, 540, 1920, 1080, 2.0, true)], 0, (3840, 2160))
                 .unwrap();
-        let layouts = build_physical_screen_layouts(&inputs).unwrap();
-
-        assert_eq!(overlay_window_origin(&layouts[0], 2.0, true), (1920, 1080));
+        assert_eq!(overlay_window_origin(&inputs[0], 2.0, None), (1920, 1080));
     }
 
     #[test]
@@ -3886,8 +3910,14 @@ mod tests {
         .unwrap();
         let layouts = build_physical_screen_layouts(&inputs).unwrap();
 
-        assert_eq!(overlay_window_origin(&layouts[0], 1.5, false), (-2560, 0));
-        assert_eq!(overlay_window_origin(&layouts[1], 1.0, false), (0, 0));
+        assert_eq!(
+            overlay_window_origin(&inputs[0], 1.5, Some(&layouts[0])),
+            (-2560, 0)
+        );
+        assert_eq!(
+            overlay_window_origin(&inputs[1], 1.0, Some(&layouts[1])),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -7029,7 +7059,7 @@ mod tests {
                 for x in 0..buf_w {
                     let src_idx = (y * src_w + x) * 4;
                     let dst_idx = y * buf_w + x;
-                    if src_idx + 3 <= rgba.len() && dst_idx < buffer.len() {
+                    if x < src_w && src_idx + 3 <= rgba.len() && dst_idx < buffer.len() {
                         let mut r = rgba[src_idx] as u32;
                         let mut g = rgba[src_idx + 1] as u32;
                         let mut b = rgba[src_idx + 2] as u32;
@@ -7119,7 +7149,7 @@ mod tests {
         );
 
         // A taller surface may have an extra row outside the captured image.
-        let mut taller = vec![0u32; src_w * (src_h + 1)];
+        let mut taller = vec![99u32; src_w * (src_h + 1)];
         render_selection_overlay_frame(&mut taller, src_w, src_h + 1, &packed, src_w, None, None);
         assert_eq!(taller, reference_render(src_w, src_h + 1, None, None));
     }
@@ -7370,6 +7400,68 @@ mod tests {
                     "mismatch for surface=({buf_w},{buf_h}) start={start_pos:?} current={current_pos:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn overlay_wider_than_capture_keeps_padding_clear_during_redraws() {
+        let mut frame = [99; 9];
+        let mut damage = OverlayDamage::default();
+        let red = 0xff0000;
+        let cyan = 0x00c8ff;
+        let plain = [11, 12, 0, 21, 22, 0, 0, 0, 0];
+        for (start, cursor, expected) in [
+            (None, None, plain),
+            (None, Some((1, 0)), [red, red, 0, 21, red, 0, 0, 0, 0]),
+            (None, Some((2, 0)), [red, red, 0, 21, 22, 0, 0, 0, 0]),
+            (
+                Some((0, 0)),
+                Some((1, 1)),
+                [cyan, cyan, 0, cyan, cyan, 0, 0, 0, 0],
+            ),
+            (None, None, plain),
+        ] {
+            update_selection_overlay_frame(
+                &mut frame,
+                3,
+                3,
+                &[11, 12, 21, 22],
+                2,
+                start,
+                cursor,
+                &mut damage,
+            );
+            assert_eq!(frame, expected, "start={start:?}, cursor={cursor:?}");
+        }
+    }
+
+    #[test]
+    fn overlay_surface_age_requires_the_previous_frame_for_incremental_updates() {
+        let background = [42; 64];
+        let render = |pos| {
+            let mut frame = [0; 64];
+            render_selection_overlay_frame(&mut frame, 8, 8, &background, 8, None, Some(pos));
+            frame
+        };
+        let latest = OverlayDamage {
+            surface_size: Some((8, 8)),
+            start_pos: None,
+            current_pos: Some((2, 2)),
+        };
+        for (age, mut frame) in [(1, render((2, 2))), (2, render((1, 1))), (0, [0; 64])] {
+            let mut damage = latest.for_buffer_age(age);
+            assert_eq!(damage.surface_size.is_some(), age == 1);
+            update_selection_overlay_frame(
+                &mut frame,
+                8,
+                8,
+                &background,
+                8,
+                None,
+                Some((3, 3)),
+                &mut damage,
+            );
+            assert_eq!(frame, render((3, 3)), "age={age}");
         }
     }
 

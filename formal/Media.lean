@@ -94,6 +94,28 @@ def tightRows (width pitch : Nat) (bytes : Array UInt8) : Option (Array UInt8) :
 example : tightRows 1 5 #[1, 2, 3, 4, 0, 5, 6, 7, 8, 0] =
     some #[1, 2, 3, 4, 5, 6, 7, 8] := by decide
 
+/-- X11 ZPixmap rounds each row up to the format's scanline alignment.
+The decoder in patches/screenshots/src/linux/xorg.rs converts both fields to
+bytes and skips the padding in O(1) per row. -/
+def zPixmapStride (width pixelBytes alignment : Nat) : Nat :=
+  (width * pixelBytes + alignment - 1) / alignment * alignment
+
+def zPixmapOffset (width pixelBytes alignment x y : Nat) : Nat :=
+  y * zPixmapStride width pixelBytes alignment + x * pixelBytes
+
+theorem zPixmap_row_fits (width pixelBytes alignment : Nat)
+    (valid : alignment = 1 ∨ alignment = 2 ∨ alignment = 4) :
+    width * pixelBytes ≤ zPixmapStride width pixelBytes alignment := by
+  unfold zPixmapStride
+  rcases valid with rfl | rfl | rfl <;> omega
+
+-- A three-pixel RGB565 row occupies six bytes plus two padding bytes.
+-- The old packed index reads black padding instead of red at (0, 1).
+example :
+    let bytes : Array UInt8 := #[0,0,0,0,0,0,0,0, 0,248,224,7,31,0,0,0]
+    let rgb565 := fun i : Nat => bytes[i]!.toNat + 256 * bytes[i+1]!.toNat
+    rgb565 ((1 * 3 + 0) * 2) = 0 ∧ rgb565 (zPixmapOffset 3 2 4 0 1) = 0xf800 := by decide
+
 /-- Packed crops validate the entire source but unpack only the selected pixels.
 Both crop paths take O(output area) time and space for nonempty crops. -/
 def cropPacked (s : Size) (data : Array Nat) (r : Region) : Option (Array Pixel) :=
@@ -197,8 +219,19 @@ def validateStart (fps : Nat) (windows : Bool) : Option StartError :=
 
 /-- In the writer, valid geometry and a matching display origin are required
 before the output file is created. The origin search costs O(displays). -/
-def recordingMonitor (origins : List (Int × Int)) (origin : Int × Int) (r : Region) :=
-  if r.x < 0 ∨ r.y < 0 ∨ r.size.area = 0 then none else origins.idxOf? origin
+def recordingMonitor (monitors : List ((Int × Int) × Size)) (origin : Int × Int) (r : Region) :
+    Option (Nat × Region) := do
+  let i ← monitors.findIdx? (fun m => m.1 == origin)
+  let (_, bounds) ← monitors[i]?
+  guard (fits bounds r)
+  return (i, r)
+
+-- A 200% desktop still uses physical pixels on both recording paths.
+-- Scaling a second time would move x = 2500 off the right edge.
+example : recordingMonitor [((0,0), ⟨3840,2160⟩)] (0,0) ⟨2500,10,⟨100,100⟩⟩ =
+    some (0, ⟨2500,10,⟨100,100⟩⟩) := by decide
+example : recordingMonitor [((0,0), ⟨3840,2160⟩)] (0,0) ⟨5000,20,⟨200,200⟩⟩ =
+    none := by decide
 
 def roundEven (n : Nat) := (n + 1) / 2 * 2
 def encodedDimension (n : Nat) := if n = 0 then 0 else max 64 (roundEven n)

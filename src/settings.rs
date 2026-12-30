@@ -203,6 +203,10 @@ fn escape_json_string(value: &str) -> String {
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
+            c if c < ' ' => {
+                use std::fmt::Write;
+                write!(escaped, "\\u{:04x}", c as u32).unwrap();
+            }
             _ => escaped.push(ch),
         }
     }
@@ -228,6 +232,22 @@ fn unescape_json_string(value: &str) -> String {
             Some('n') => unescaped.push('\n'),
             Some('r') => unescaped.push('\r'),
             Some('t') => unescaped.push('\t'),
+            Some('u') => {
+                // Decode the control escapes emitted above. Preserve unknown
+                // or incomplete escapes verbatim, as for other manual edits.
+                let control = chars
+                    .as_str()
+                    .get(..4)
+                    .filter(|s| s.starts_with("00"))
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                    .filter(|&byte| byte < b' ');
+                if let Some(byte) = control {
+                    chars.nth(3);
+                    unescaped.push(char::from(byte));
+                } else {
+                    unescaped.push_str("\\u");
+                }
+            }
             Some(other) => {
                 unescaped.push('\\');
                 unescaped.push(other);
@@ -1687,6 +1707,18 @@ mod tests {
     // --- escape_json_string direct tests ---
 
     #[test]
+    fn every_json_control_character_is_escaped_and_round_trips() {
+        let controls: String = ('\0'..='\u{1f}').collect();
+        let escaped = escape_json_string(&controls);
+        assert!(escaped.bytes().all(|byte| byte >= 0x20), "{escaped:?}");
+        assert_eq!(unescape_json_string(&escaped), controls);
+        assert_eq!(unescape_json_string(r"\\u001b"), r"\u001b");
+        assert_eq!(unescape_json_string(r"\u001B"), "\x1b");
+        let unchanged = r"\u00xA\u0020\u1000\u0";
+        assert_eq!(unescape_json_string(unchanged), unchanged);
+    }
+
+    #[test]
     fn escape_json_string_empty_input() {
         assert_eq!(escape_json_string(""), "");
     }
@@ -2525,14 +2557,12 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn escape_json_string_nul_and_control_chars_pass_through() {
-        // NUL and other control chars are not escaped by our minimal escaper
-        let input = "a\x00b\x01c";
-        let escaped = escape_json_string(input);
-        assert_eq!(
-            escaped, input,
-            "non-standard control chars pass through unchanged"
-        );
+    fn settings_file_keeps_control_characters_in_strings_as_json_escapes() {
+        let mut settings = custom_settings();
+        settings.hotkeys.window = "a\x00b\x01c".into();
+        let json = format_settings_json(&settings);
+        assert!(json.contains(r"a\u0000b\u0001c"));
+        assert_eq!(parse_settings_json(&json), settings);
     }
 
     #[test]

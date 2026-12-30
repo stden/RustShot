@@ -290,7 +290,10 @@ impl RustShotApp {
             Err(error) => {
                 saved.hotkeys = self.hotkeys.bindings().clone();
                 let message = match settings::save_settings(&saved) {
-                    Ok(()) => format!("{error}\n\nThe previous shortcuts were restored in Settings."),
+                    Ok(()) => {
+                        self.hotkeys.acknowledge_restored_bindings();
+                        format!("{error}\n\nThe previous shortcuts were restored in Settings.")
+                    }
                     Err(save_error) => format!("{error}\n\nCould not restore Settings: {save_error}. Edit the shortcuts in Settings and save again."),
                 };
                 report_hotkey_error(&message);
@@ -1318,11 +1321,14 @@ mod tests {
             .hotkeys
             .window
             .clone_from(&invalid.hotkeys.screenshot);
-        settings::save_settings(&invalid).unwrap();
-        app.next_settings_check = std::time::Instant::now();
-        app.refresh_hotkeys();
-        assert_eq!(app.hotkeys.bindings(), &saved.hotkeys);
-        assert_eq!(settings::load_settings(), saved);
+        // Save the same edit again before the tray can poll its own restoration.
+        for _ in 0..2 {
+            settings::save_settings(&invalid).unwrap();
+            app.next_settings_check = std::time::Instant::now();
+            app.refresh_hotkeys();
+            assert_eq!(app.hotkeys.bindings(), &saved.hotkeys);
+            assert_eq!(settings::load_settings(), saved);
+        }
         log::logger().flush();
         let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
         assert!(

@@ -78,7 +78,7 @@ Source builds need X11, GTK 3, libxdo, and pkg-config. The
 <summary>🔽 Ubuntu / Debian</summary>
 
 ```bash
-sudo apt-get install pkg-config libgtk-3-dev libxdo-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+sudo apt-get install pkg-config libgtk-3-dev libxdo-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-0
 ```
 </details>
 
@@ -255,7 +255,8 @@ initialization and event servicing.
 
 ```bash
 rtk proxy mise run check       # Verify compilation
-rtk proxy mise run test        # Run both Rust packages' tests
+rtk proxy mise run test        # Run Rust tests, including the patched screenshot library
+rtk proxy mise run test:lean   # Check formal/*.lean with a local Lean 4 installation
 rtk proxy mise run fmt         # Format Rust code
 rtk proxy mise run lint        # Lint all targets
 rtk proxy mise run bench       # Measure performance

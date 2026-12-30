@@ -22,10 +22,18 @@ def quote (s : String) : String :=
   let body := s.toList.flatMap fun c =>
     match escapes.lookup c with
     | some e => ['\\', e]
-    | none => [c]
+    | none =>
+      if c.toNat < 32 then
+        ['\\', 'u', '0', '0', Nat.digitChar (c.toNat / 16), Nat.digitChar (c.toNat % 16)]
+      else [c]
   String.ofList ('"' :: body ++ ['"'])
 
 private def unescape : List Char → List Char
+  | '\\' :: 'u' :: '0' :: '0' :: h :: l :: cs =>
+    let digit := "0123456789abcdef".toList.idxOf l.toLower
+    if (h == '0' || h == '1') && digit < 16 then
+      Char.ofNat ((h.toNat - 48) * 16 + digit) :: unescape cs
+    else '\\' :: 'u' :: unescape ('0' :: '0' :: h :: l :: cs)
   | '\\' :: c :: cs =>
     match (('/','/') :: escapes.map Prod.swap).lookup c with
     | some d => d :: unescape cs
@@ -110,6 +118,11 @@ def encode (s : Config) : String :=
   "{\n  " ++ String.intercalate ",\n  " (pairs.map fun (k, v) => quote k ++ ": " ++ v) ++ "\n}"
 
 #guard unquote (quote "C:\\a\n\"b\"") == some "C:\\a\n\"b\""
+-- Check the complete JSON control range, including the 27 values without a short escape.
+#guard (List.range 32).all fun n =>
+  let c := String.singleton (Char.ofNat n)
+  (quote c).toList.all (fun out => out.toNat ≥ 32) && unquote (quote c) == some c
+#guard unquote "\"\\u001B\"" == some "\x1b"
 #guard normalizeFps 0 == 30 && normalizeFormat "jpeg" == "png"
 private def sample := parse
   "{\"future\":{\"a\":[\"x,}\",2]},\"recording_fps\":24,\"recording_fps\":8,\"auto_start\":false}"
