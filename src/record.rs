@@ -1483,6 +1483,14 @@ mod tests {
     }
 
     #[test]
+    fn recording_frame_padding_clears_all_unused_rows_in_reused_buffer() {
+        let mut bgra = [123; 48];
+        rgba_to_bgra_bottom_up_padded_into(&[255; 16], &mut bgra, (2, 2), (2, 6)).unwrap();
+        assert_eq!(&bgra[..32], &[0; 32]);
+        assert_eq!(&bgra[32..], &[255; 16]);
+    }
+
+    #[test]
     fn recording_frame_padding_rejects_incompatible_dimensions() {
         for dimensions in [(5, 4), (4, 5)] {
             let rgba = [0; 80];
