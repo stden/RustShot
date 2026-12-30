@@ -75,8 +75,11 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             cargo mutants --timeout 120 --in-place --no-shuffle --re "$WINDOWS_MUTANTS" "${args[@]}"
           else
+            # cargo-mutants 27.1.0 applies no name regex to "delete field" mutants,
+            # so the Windows-only modules also need file excludes on Linux.
             xvfb-run -a --server-args="-screen 0 1920x1080x24 -noreset" \
               cargo mutants --timeout 60 --jobs 4 --no-shuffle --shard "$SHARD/8" \
+              --exclude src/gdi.rs --exclude src/settings_dialog.rs \
               --exclude-re "$WINDOWS_MUTANTS" "${args[@]}"
           fi
       - name: Upload mutation results
