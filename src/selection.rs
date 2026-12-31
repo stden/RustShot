@@ -4671,6 +4671,14 @@ mod tests {
         assert_eq!(infer_physical_y(&reference, &target, 0), None);
     }
 
+    #[test]
+    fn infer_physical_y_target_above_matches_only_logical_bottom_edge() {
+        // High-DPI target above: its logical bottom touches the reference, its physical bottom (2160) does not.
+        let reference = make_screen(0, 1080, 1920, 1080, 1920, 1080);
+        let target = make_screen(0, 0, 1920, 1080, 3840, 2160);
+        assert_eq!(infer_physical_y(&reference, &target, 1080), Some(-1080));
+    }
+
     // --- infer_physical_y_from_horizontal_neighbor tests ---
 
     #[test]
@@ -5614,6 +5622,41 @@ mod tests {
         assert_eq!(
             infer_physical_x_from_vertical_neighbor(&reference, &target, 0),
             Some(160)
+        );
+    }
+
+    #[test]
+    fn infer_physical_y_from_horizontal_neighbor_matches_only_target_logical_right_edge() {
+        // Only target_right == reference.logical_x holds; the target's physical right (3840) does not touch.
+        let reference = screen_layout((1920, 40, 1920, 1080), (1920, 1080), true);
+        let target = screen_layout((0, 100, 1920, 1080), (3840, 2160), false);
+        // y_diff = 100 - 40 = 60, scale ratio = 2.0, so physical y = 40 + 120 = 160.
+        assert_eq!(
+            infer_physical_y_from_horizontal_neighbor(&reference, &target, 40),
+            Some(160)
+        );
+    }
+
+    #[test]
+    fn infer_physical_y_from_horizontal_neighbor_matches_only_reference_physical_right_edge() {
+        // Scaled reference: logical right 1280, physical right 1920 == target.logical_x.
+        let reference = screen_layout((0, 0, 1280, 720), (1920, 1080), true);
+        let target = screen_layout((1920, 100, 1920, 1080), (1920, 1080), false);
+        assert_eq!(
+            infer_physical_y_from_horizontal_neighbor(&reference, &target, 0),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn infer_physical_x_from_vertical_neighbor_matches_only_target_logical_bottom_edge() {
+        // Only target_bottom == reference.logical_y holds; the target's physical bottom (2160) does not touch.
+        let reference = screen_layout((0, 1080, 1920, 1080), (1920, 1080), true);
+        let target = screen_layout((300, 0, 1920, 1080), (3840, 2160), false);
+        // x_diff = 300, scale ratio = 3840/1920 = 2.0, so physical x = 0 + 600.
+        assert_eq!(
+            infer_physical_x_from_vertical_neighbor(&reference, &target, 0),
+            Some(600)
         );
     }
 
