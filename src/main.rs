@@ -954,7 +954,7 @@ fn run_select_record() {
     use crate::selection::select_region_for_recording;
 
     let settings = settings::load_settings();
-    run_select_record_with(
+    if let Err(e) = run_select_record_with(
         || child_process::RecordingStop::listen(std::io::stdin()),
         &settings,
         record::validate_recording_start,
@@ -965,9 +965,13 @@ fn run_select_record() {
         RecordingSession::start_in_dir,
         RecordingSession::is_finished,
         RecordingSession::stop,
-    );
+    ) {
+        report_child_process_error(&e);
+    }
 }
 
+/// Return the diagnostic for the child process to report.
+/// Cancellation and a stop request before recording starts are silent.
 fn run_select_record_with<ListenFn, SelectFn, Session, StartFn, IsFinishedFn, StopSessionFn>(
     listen_fn: ListenFn,
     settings: &settings::Settings,
@@ -976,62 +980,46 @@ fn run_select_record_with<ListenFn, SelectFn, Session, StartFn, IsFinishedFn, St
     start_fn: StartFn,
     mut is_finished_fn: IsFinishedFn,
     stop_session_fn: StopSessionFn,
-) where
+) -> Result<(), String>
+where
     ListenFn: FnOnce() -> Result<child_process::RecordingStop, String>,
     SelectFn: FnOnce() -> Result<((i32, i32), selection::Region), String>,
     StartFn: FnOnce(i32, i32, selection::Region, u32, PathBuf) -> Result<Session, String>,
     IsFinishedFn: FnMut(&Session) -> bool,
     StopSessionFn: FnOnce(Session) -> Result<PathBuf, String>,
 {
-    let stop = match listen_fn() {
-        Ok(stop) => stop,
-        Err(e) => {
-            report_child_process_error(&e);
-            return;
-        }
-    };
-    if let Err(e) = validate_start(settings.recording_fps) {
-        report_child_process_error(&format!("Failed to start recording: {}", e));
-        return;
-    }
+    let stop = listen_fn()?;
+    validate_start(settings.recording_fps)
+        .map_err(|e| format!("Failed to start recording: {}", e))?;
 
     let ((screen_x, screen_y), region) = match select_fn() {
         Ok(r) => r,
-        Err(e) if e == "Selection cancelled" => return,
-        Err(e) => {
-            report_child_process_error(&format!("Selection error: {}", e));
-            return;
-        }
+        Err(e) if e == "Selection cancelled" => return Ok(()),
+        Err(e) => return Err(format!("Selection error: {}", e)),
     };
 
     if stop.is_stopped() {
-        return;
+        return Ok(());
     }
 
     info!(
         "Starting recording at ({}, {}), region: {:?}",
         screen_x, screen_y, region
     );
-    let session = match start_fn(
+    let session = start_fn(
         screen_x,
         screen_y,
         region,
         settings.recording_fps,
         settings.recordings_dir.clone(),
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            report_child_process_error(&format!("Failed to start recording: {}", e));
-            return;
-        }
-    };
+    )
+    .map_err(|e| format!("Failed to start recording: {}", e))?;
 
     stop.wait_until_stopped_or(|| is_finished_fn(&session));
 
-    match stop_session_fn(session) {
-        Ok(path) => info!("Recording saved to: {}", path.display()),
-        Err(e) => report_child_process_error(&format!("Recording error: {}", e)),
-    }
+    let path = stop_session_fn(session).map_err(|e| format!("Recording error: {}", e))?;
+    info!("Recording saved to: {}", path.display());
+    Ok(())
 }
 
 /// Execute a single CLI capture and print the result path.
@@ -5031,7 +5019,7 @@ mod tests {
             } else {
                 &valid_settings
             };
-            run_select_record_with(
+            let result = run_select_record_with(
                 || {
                     if case == 0 {
                         Err("listen failed".to_string())
@@ -5081,6 +5069,19 @@ mod tests {
                     }
                 },
             );
+            let expected = match case {
+                0 => Err("listen failed".to_string()),
+                1 => Err(format!(
+                    "Failed to start recording: {}",
+                    record::validate_recording_start(0).unwrap_err()
+                )),
+                3 => Err("Selection error: display unavailable".to_string()),
+                5 => Err("Failed to start recording: encoder init failed".to_string()),
+                7 => Err("Recording error: finalize failed".to_string()),
+                // 2: cancelled selection, 4: stopped before start, 6: saved.
+                _ => Ok(()),
+            };
+            assert_eq!(result, expected, "result in case {case}");
             assert_eq!(selected.get(), case >= 2, "selection in case {case}");
             assert_eq!(started.get(), case >= 5, "recording in case {case}");
             assert_eq!(finalized.get(), case >= 6, "finalization in case {case}");
