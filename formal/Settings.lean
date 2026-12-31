@@ -91,6 +91,24 @@ structure Config where
   recordKey : String
   extra : Fields
 
+/-- The Windows dialog supplies only the five visible fields. The latest
+on-disk version supplies the shortcuts and unknown fields at save time. -/
+def mergeDialogEdits (edited saved : Config) : Config :=
+  { edited with
+    screenshotKey := saved.screenshotKey
+    windowKey := saved.windowKey
+    recordKey := saved.recordKey
+    extra := saved.extra }
+
+theorem dialogPreservesHiddenFields (edited saved : Config) :
+    let result := mergeDialogEdits edited saved
+    result.screenshotKey = saved.screenshotKey ∧ result.windowKey = saved.windowKey ∧
+      result.recordKey = saved.recordKey ∧ result.extra = saved.extra :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+theorem latestDialogEdits (latest prior saved : Config) :
+    mergeDialogEdits latest (mergeDialogEdits prior saved) = mergeDialogEdits latest saved := rfl
+
 def reserved : List String := ["screenshots_dir", "recordings_dir", "default_format",
   "recording_fps", "auto_start", "screenshot_hotkey", "window_hotkey", "record_hotkey"]
 
@@ -128,6 +146,10 @@ private def sample := parse
   "{\"future\":{\"a\":[\"x,}\",2]},\"recording_fps\":24,\"recording_fps\":8,\"auto_start\":false}"
   "pictures" "videos"
 #guard sample.fps == 24 && !sample.autoStart
+#guard (mergeDialogEdits { sample with fps := 60, extra := {} }
+  { sample with screenshotKey := "Ctrl+F10" }).screenshotKey == "Ctrl+F10"
+#guard (mergeDialogEdits { sample with fps := 60, extra := {} } sample).fps == 60
+#guard (mergeDialogEdits { sample with extra := {} } sample).extra.toList == sample.extra.toList
 #guard sample.extra.get? "future" == some "{\"a\":[\"x,}\",2]}"
 #guard (parse (encode sample) "" "").extra.toList == sample.extra.toList
 #guard (fields (encode { sample with extra := sample.extra.insert "recording_fps" "1" })).get?

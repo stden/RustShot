@@ -30,13 +30,28 @@ vectors, channels or hash tables.
 | Lean source | Rust sources | Algorithms and checks |
 | --- | --- | --- |
 | [Selection](../../formal/Selection.lean) | selection.rs | Cursor priority, capture failures, DPI, layout propagation, normalization, recording containment, pointer events, damage, buffer reuse and scheduling. `possible_exact` characterizes eligible neighbors. `moveLine_matches_render` and `redraw_matches_render` check pixel equivalence. |
-| [Control](../../formal/Control.lean) | cli.rs, main.rs, tray.rs, hotkeys.rs, child_process.rs, latency.rs | Argument scanning, mode and format routing, menu and hotkey dispatch, file stamps, rollback, child lifetimes, recording control, timing and nearest ranks. Equal stamps avoid a settings read. Registration compares O(k²) pairs for k bindings. |
-| [Media](../../formal/Media.lean) | capture.rs, selection.rs, record.rs, selection_clipboard.rs, tray.rs | O(p) packing, cropping, row conversion, encoding preparation and pipe transfer for p pixels. Validate the nonempty 512 MiB transfer limit. Model writer selection, missed frame slots, timestamps, bounded capture buffers, sample reuse, save paths and icon generation. Frame preparation costs O(fp) for f frames. |
+| [Control](../../formal/Control.lean) | cli.rs, main.rs, tray.rs, hotkeys.rs, settings_dialog.rs, child_process.rs, folder.rs, latency.rs | Startup and tray lifecycle, CLI routing, clipboard and save ordering, bounded FIFO admission and draining, settings polling, rollback, child lifetimes, recording control, folder opening, timing and nearest ranks. Equal stamps avoid a settings read. Registration compares O(k²) pairs for k bindings. |
+| [Media](../../formal/Media.lean) | capture.rs, selection.rs, record.rs, selection_clipboard.rs, tray.rs | O(p) packing, cropping, row conversion, encoding preparation and pipe transfer for p pixels. Check the 512 MiB transfer limit, GDI dimensions, Rust allocation limits and the capacity returned by Media Foundation. Model writer selection, missed frame slots, timestamps, bounded capture buffers, sample reuse, save paths and icon generation. Frame preparation costs O(fp) for f frames. |
 | [Runtime](../../formal/Runtime.lean) | simd.rs, gdi.rs, clipboard.rs, settings_dialog.rs | AVX2 and SSSE3 lane masks, scalar tails, exact row coverage, GDI cleanup order, clipboard ownership and dialog validation. Vectorization preserves linear pixel work. |
-| [Settings](../../formal/Settings.lean) | settings.rs | Top-level field scanning, quoting, normalization, defaults and round trips of unknown fields. Scanning is linear in input bytes for a fixed schema. Retaining arbitrary extra keys also incurs ordered-map insertion costs. |
+| [Settings](../../formal/Settings.lean) | settings.rs, settings_dialog.rs | Top-level field scanning, quoting, normalization, defaults and round trips of unknown fields. Dialog saves preserve the latest shortcuts and unknown fields. Scanning is linear in input bytes for a fixed schema. Retaining arbitrary extra keys also incurs ordered-map insertion costs. |
 | [Portal](../../formal/Portal.lean) | portal.rs | Backend selection, request handles, signal filtering, timeout and error policies, and linear percent decoding of file URIs. |
+| [Verification](../../formal/Verification.lean) | ci.yml, mutations.yml, main-ruleset.json | Pull requests require successful checks on the current revisions, including mutation tests on changed Rust lines. Pushes to main and manual runs check the full mutation set separately. |
+| [Coverage](../../formal/Coverage.lean) | mise.toml, LLVM JSON export | `complete_iff` proves that a passing report has a positive line count, reconciles with the per-file counts and covers every reported executable line. Integer counts avoid rounding errors. |
 | [Duplicates](../../formal/Duplicates.lean) | tools/check_duplicates/src/main.rs | Capped line collection, seed keys, extension, first-path filtering and maximal reports. `sweep_correct` proves equivalence to nested search for locations ordered by path and start. `sweep_bound` counts comparisons. |
 | [Shared bounds](../../lean/RustShot.lean) | Cross-module contracts | Partition cost, scheduling invariants, layout budget, ordered parallel capture, pixel indices, transfer sizes, frame geometry and bounded save queues. `layoutBound` assumes at most m dequeues, 2m + 1 fallback sweeps and 2m successful searches. |
+
+## Tray lifecycle
+
+- `startupLaunchIff` characterizes when startup hands registered shortcuts to
+  the event loop. The Windows settings child bypasses argument parsing. Linux
+  initializes GTK first. The tray reads the file stamp before loading settings.
+- `dispatchThroughExit` and `tickStopsAtExit` preserve the unread suffix after
+  the first Exit and suppress the next wake. Without Exit, `tickSchedulesWake`
+  dispatches the full batch and schedules the platform deadline.
+- `firstFailureStillStopsRecorder` checks that a selection shutdown error
+  leaves the recording stop attempt intact. `joinPreservesWaitingJobs` checks
+  FIFO order under normal worker completion, including failed writes.
+  `secondCloseIsEmpty` rules out repeated cleanup when the tray is dropped.
 
 ## Acceptance and limits
 
@@ -48,6 +63,11 @@ vectors, channels or hash tables.
   scan, incremental drawing with full rendering, and interval containment
   with nested search. Include ties, clipped edges, stale buffers and gaps.
 - Run `rtk proxy mise run lint` and `rtk proxy mise run duplication`.
+- To check the 100% line coverage goal, run `rtk proxy mise run coverage` and then
+  `rtk proxy mise run coverage:verify` on the same checkout. The second command
+  checks the existing report and fails on missing lines or inconsistent counts.
+  Each report describes only the files and lines instrumented for that build.
+  The check is independent of the merge policy and mutation tests.
 - Lean checks independent models on representable inputs. Exact scale ratios
   approximate floating-point DPI arithmetic. File stamps cannot distinguish
   edits with identical length and modification time. Native handles, SIMD

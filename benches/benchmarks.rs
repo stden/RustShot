@@ -1424,41 +1424,52 @@ fn bench_capture_screenshot(c: &mut Criterion) {
 // capture_screenshot_stages — per-stage profiling of the screenshot pipeline
 // ---------------------------------------------------------------------------
 
+fn bench_capture_and_conversion(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    name: &str,
+    capture_stage: &str,
+    conversion_stage: &str,
+) {
+    // Enumerating monitors can succeed even when desktop access is denied.
+    let probe =
+        capture::benchmark_first_screen_from_result(benchmark_screens()).and_then(|screen| {
+            screen
+                .capture()
+                .map(|frame| (screen, frame))
+                .map_err(|e| format!("Failed to capture screen: {e}"))
+        });
+    let (screen, frame) = match probe {
+        Ok(pair) => pair,
+        Err(err) => {
+            for stage in [capture_stage, conversion_stage] {
+                benchmark_skip(&format!("{name}/{stage}"), &err);
+            }
+            return;
+        }
+    };
+    group.bench_function(capture_stage, |b| {
+        b.iter(|| {
+            screen
+                .capture()
+                .expect("screen capture failed during benchmark")
+        });
+    });
+    let (w, h) = frame.dimensions();
+    let raw = frame.into_raw();
+    group.bench_function(conversion_stage, |b| {
+        b.iter(|| RgbaImage::from_raw(w, h, raw.clone()));
+    });
+}
+
 fn bench_capture_screenshot_stages(c: &mut Criterion) {
     let mut group = c.benchmark_group("capture_screenshot_stages");
 
-    // Stage 1: screen capture only (no save)
-    match capture::benchmark_first_screen_from_result(benchmark_screens()) {
-        Ok(screen) => {
-            group.bench_function("screen_capture_only", |b| {
-                b.iter(|| {
-                    let _ = black_box(screen.capture());
-                });
-            });
-        }
-        Err(err) => benchmark_skip("capture_screenshot_stages/screen_capture_only", &err),
-    }
-
-    // Stage 2: image conversion (RgbaImage::from_raw on a captured frame)
-    match capture::benchmark_first_screen_from_result(benchmark_screens()) {
-        Ok(screen) => match screen.capture() {
-            Ok(captured) => {
-                let w = captured.width();
-                let h = captured.height();
-                let raw = captured.into_raw();
-                group.bench_function("image_conversion", |b| {
-                    b.iter(|| {
-                        let _ = black_box(RgbaImage::from_raw(w, h, raw.clone()));
-                    });
-                });
-            }
-            Err(err) => benchmark_skip(
-                "capture_screenshot_stages/image_conversion",
-                &format!("Failed to capture screen: {err}"),
-            ),
-        },
-        Err(err) => benchmark_skip("capture_screenshot_stages/image_conversion", &err),
-    }
+    bench_capture_and_conversion(
+        &mut group,
+        "capture_screenshot_stages",
+        "screen_capture_only",
+        "image_conversion",
+    );
 
     // Stage 3-9: save benchmarks on a synthetic 1920x1080 image
     let synth = RgbaImage::from_pixel(1920, 1080, image::Rgba([100, 150, 200, 255]));
@@ -1548,38 +1559,12 @@ fn bench_capture_screenshot_stages(c: &mut Criterion) {
 fn bench_recording_stages(c: &mut Criterion) {
     let mut group = c.benchmark_group("recording_stages");
 
-    // Stage 1: screen capture raw (same as screenshot, confirms recording context)
-    match capture::benchmark_first_screen_from_result(benchmark_screens()) {
-        Ok(screen) => {
-            group.bench_function("screen_capture_raw", |b| {
-                b.iter(|| {
-                    let _ = black_box(screen.capture());
-                });
-            });
-        }
-        Err(err) => benchmark_skip("recording_stages/screen_capture_raw", &err),
-    }
-
-    // Stage 2: image_from_raw — RgbaImage::from_raw on a captured frame
-    match capture::benchmark_first_screen_from_result(benchmark_screens()) {
-        Ok(screen) => match screen.capture() {
-            Ok(captured) => {
-                let w = captured.width();
-                let h = captured.height();
-                let raw = captured.into_raw();
-                group.bench_function("image_from_raw", |b| {
-                    b.iter(|| {
-                        let _ = black_box(RgbaImage::from_raw(w, h, raw.clone()));
-                    });
-                });
-            }
-            Err(err) => benchmark_skip(
-                "recording_stages/image_from_raw",
-                &format!("Failed to capture screen: {err}"),
-            ),
-        },
-        Err(err) => benchmark_skip("recording_stages/image_from_raw", &err),
-    }
+    bench_capture_and_conversion(
+        &mut group,
+        "recording_stages",
+        "screen_capture_raw",
+        "image_from_raw",
+    );
 
     // Stage 3: crop_region — crop a 800x600 region from a 1920x1080 frame
     {

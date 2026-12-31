@@ -26,6 +26,10 @@ run = "rtk cargo build --release"
 description = "Run tests and export LLVM code coverage"
 run = "rtk proxy cargo llvm-cov --json --output-path target/coverage.json"
 
+[tasks."coverage:verify"]
+description = "Check the latest LLVM JSON export for exact 100% line coverage"
+run = "rtk proxy mise x lean@4.30.0 -- lean -DwarningAsError=true --run formal/Coverage.lean target/coverage.json"
+
 [tasks.check]
 description = "Check all Cargo targets"
 run = "rtk cargo check --all-targets"

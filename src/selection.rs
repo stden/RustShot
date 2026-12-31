@@ -24,7 +24,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopBuilder},
     window::{CursorIcon, Window, WindowAttributes, WindowLevel},
 };
 
@@ -325,6 +325,23 @@ impl FallbackBounds {
     fn has_candidate(&self, start: i32, size: u32) -> bool {
         self.min_end <= i64::from(start) || logical_end(start, size) <= self.max_start
     }
+
+    /// Only run a nearest-neighbor scan for an unresolved, separated interval.
+    /// Extend the bounds immediately so later monitors can use this coordinate.
+    fn resolve(
+        &mut self,
+        current: Option<i32>,
+        start: i32,
+        size: u32,
+        scan: impl FnOnce() -> Option<i32>,
+    ) -> Option<i32> {
+        if current.is_some() || !self.has_candidate(start, size) {
+            return None;
+        }
+        let candidate = scan()?;
+        self.include(start, size);
+        Some(candidate)
+    }
 }
 
 fn fallback_physical_x(
@@ -509,30 +526,25 @@ fn build_physical_screen_layouts(
 
         let mut progress = false;
         for (index, input) in inputs.iter().enumerate() {
-            let mut newly_resolved = false;
-            if physical_x[index].is_none()
-                && x_bounds.has_candidate(input.logical_x, input.logical_width)
-            {
-                if let Some(candidate) = fallback_physical_x(inputs, &physical_x, index) {
-                    physical_x[index] = Some(candidate);
-                    x_bounds.include(input.logical_x, input.logical_width);
-                    progress = true;
-                    newly_resolved = physical_y[index].is_some();
-                }
+            let x = x_bounds.resolve(
+                physical_x[index],
+                input.logical_x,
+                input.logical_width,
+                || fallback_physical_x(inputs, &physical_x, index),
+            );
+            let y = y_bounds.resolve(
+                physical_y[index],
+                input.logical_y,
+                input.logical_height,
+                || fallback_physical_y(inputs, &physical_y, index),
+            );
+            if x.is_none() && y.is_none() {
+                continue;
             }
-
-            if physical_y[index].is_none()
-                && y_bounds.has_candidate(input.logical_y, input.logical_height)
-            {
-                if let Some(candidate) = fallback_physical_y(inputs, &physical_y, index) {
-                    physical_y[index] = Some(candidate);
-                    y_bounds.include(input.logical_y, input.logical_height);
-                    progress = true;
-                    newly_resolved = physical_x[index].is_some();
-                }
-            }
-
-            if newly_resolved {
+            progress = true;
+            physical_x[index] = physical_x[index].or(x);
+            physical_y[index] = physical_y[index].or(y);
+            if physical_x[index].is_some() && physical_y[index].is_some() {
                 queue.push(index);
                 resolved_count += 1;
             }
@@ -1311,6 +1323,35 @@ impl OverlayDamage {
         })
     }
 
+    /// With a fixed anchor, a straight drag only changes the strip swept by
+    /// the moving edge, including the ends of the two perpendicular edges.
+    fn drag_motion_rect(
+        self,
+        buf_w: usize,
+        buf_h: usize,
+        start: Option<(i32, i32)>,
+        cursor: Option<(i32, i32)>,
+    ) -> Option<softbuffer::Rect> {
+        if self.surface_size != Some((buf_w, buf_h)) || self.start_pos != start {
+            return None;
+        }
+        let (ax, ay) = start?;
+        let (x, y) = self.current_pos?;
+        let end = cursor?;
+        let opposite = match (x == end.0, y == end.1) {
+            (false, true) => (x, ay),
+            (true, false) => (ax, y),
+            _ => return None,
+        };
+        let strip = border_geometry(opposite, end, buf_w, buf_h);
+        Some(softbuffer::Rect {
+            x: strip.x_start as u32,
+            y: strip.y_start as u32,
+            width: NonZeroU32::new((strip.x_end - strip.x_start) as u32)?,
+            height: NonZeroU32::new((strip.y_end - strip.y_start) as u32)?,
+        })
+    }
+
     /// Only age one contains the last presented frame. New and older buffers
     /// need the full background and a full presentation.
     fn for_buffer_age(self, age: u8) -> Self {
@@ -1938,14 +1979,16 @@ fn monitor_present_damage_rects(
     start_pos: Option<(i32, i32)>,
     current_pos: Option<(i32, i32)>,
 ) -> Vec<softbuffer::Rect> {
-    let rects = overlay_present_damage_rects(previous_damage, buf_w, buf_h, start_pos, current_pos);
-    if platform == OverlayPlatform::Windows {
-        // Win32 presents each damage rectangle with a separate BitBlt. Collapsing to
-        // one tight bounding box keeps erasing and drawing atomic in a single BitBlt.
-        bounding_damage_rect(&rects).into_iter().collect()
-    } else {
-        rects
+    let rects =
+        || overlay_present_damage_rects(previous_damage, buf_w, buf_h, start_pos, current_pos);
+    if platform != OverlayPlatform::Windows {
+        return rects();
     }
+    // Keep erasing and drawing atomic in one Win32 BitBlt.
+    if let Some(strip) = previous_damage.drag_motion_rect(buf_w, buf_h, start_pos, current_pos) {
+        return vec![strip];
+    }
+    bounding_damage_rect(&rects()).into_iter().collect()
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1958,10 +2001,11 @@ fn draw_monitor_surface(
     start_pos: Option<(i32, i32)>,
     current_pos: Option<(i32, i32)>,
 ) {
-    let (Some(_), Some(surface)) = (window, surface) else {
-        return;
-    };
-    let Ok(mut buffer) = surface.buffer_mut() else {
+    let Some(mut buffer) = window
+        .as_ref()
+        .and(surface.as_mut())
+        .and_then(|surface| surface.buffer_mut().ok())
+    else {
         return;
     };
 
@@ -2015,6 +2059,10 @@ type CreatedMonitorWindowSurface = (
     (u32, u32),
 );
 
+fn overlay_error<E: std::fmt::Display>(operation: &'static str) -> impl FnOnce(E) -> String {
+    move |error| format!("{operation}: {error}")
+}
+
 fn monitor_window_attributes(
     platform: OverlayPlatform,
     width: u32,
@@ -2024,6 +2072,7 @@ fn monitor_window_attributes(
 ) -> WindowAttributes {
     let attributes = WindowAttributes::default()
         .with_title("RustShot")
+        .with_cursor(CursorIcon::Crosshair)
         .with_inner_size(PhysicalSize::new(width, height))
         .with_position(PhysicalPosition::new(x, y))
         .with_decorations(false)
@@ -2038,43 +2087,49 @@ fn monitor_window_attributes(
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn create_monitor_window_and_surface(
-    event_loop: &ActiveEventLoop,
+fn resolved_monitor_attributes(
+    _event_loop: &ActiveEventLoop,
     width: u32,
     height: u32,
     x: i32,
     y: i32,
-) -> Result<CreatedMonitorWindowSurface, String> {
+) -> Result<WindowAttributes, String> {
     let attrs = monitor_window_attributes(OVERLAY_PLATFORM, width, height, x, y);
     #[cfg(windows)]
     let attrs = {
-        let monitor = event_loop
+        let monitor = _event_loop
             .available_monitors()
             .find(|monitor| monitor.position() == PhysicalPosition::new(x, y))
             .ok_or_else(|| format!("Selection monitor at ({x}, {y}) is no longer available"))?;
         attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(monitor))))
     };
 
+    Ok(attrs)
+}
+
+fn create_surface_from_attributes(
+    event_loop: &ActiveEventLoop,
+    attrs: WindowAttributes,
+) -> Result<CreatedMonitorWindowSurface, String> {
     let window = event_loop
         .create_window(attrs)
         .map(Rc::new)
-        .map_err(|e| format!("Failed to create window: {e}"))?;
-    window.set_cursor(CursorIcon::Crosshair);
+        .map_err(overlay_error("Failed to create window"))?;
 
     let actual_size = window.inner_size();
     let surface_w = actual_size.width.max(1);
     let surface_h = actual_size.height.max(1);
 
     let context = softbuffer::Context::new(window.clone())
-        .map_err(|e| format!("Failed to create graphics context: {e}"))?;
+        .map_err(overlay_error("Failed to create graphics context"))?;
     let mut surface = softbuffer::Surface::new(&context, window.clone())
-        .map_err(|e| format!("Failed to create surface: {e}"))?;
+        .map_err(overlay_error("Failed to create surface"))?;
     surface
         .resize(
             NonZeroU32::new(surface_w).unwrap(),
             NonZeroU32::new(surface_h).unwrap(),
         )
-        .map_err(|e| format!("Failed to resize surface: {e}"))?;
+        .map_err(overlay_error("Failed to resize surface"))?;
 
     Ok((window, surface, (surface_w, surface_h)))
 }
@@ -2506,17 +2561,43 @@ impl SelectionApp {
         self.release_window();
         event_loop.exit();
     }
-}
 
-#[cfg_attr(coverage_nightly, coverage(off))]
-impl ApplicationHandler for SelectionApp {
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if cfg!(windows) {
+    fn handle_key_input(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        state: ElementState,
+        key: winit::keyboard::PhysicalKey,
+    ) {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        if state == ElementState::Pressed && key == PhysicalKey::Code(KeyCode::Escape) {
+            self.cancelled = true;
+            self.close_overlay(event_loop);
+        }
+    }
+
+    fn move_cursor(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        platform: OverlayPlatform,
+        monitor_index: usize,
+        position: (i32, i32),
+    ) {
+        for redraw in self.cursor_redraws(platform, monitor_index, position) {
+            match redraw {
+                CursorRedraw::Present(idx) => self.redraw_scheduler.mark_dirty(idx),
+                CursorRedraw::Request(idx) => self.request_redraw_for_monitor(idx),
+            }
+        }
+        if platform == OverlayPlatform::Windows {
             self.flush_cursor_redraws(event_loop, Instant::now());
         }
     }
 
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+    fn initialize_monitors(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        attributes: fn(&ActiveEventLoop, u32, u32, i32, i32) -> Result<WindowAttributes, String>,
+    ) {
         if self.window.is_some() {
             return;
         }
@@ -2527,8 +2608,11 @@ impl ApplicationHandler for SelectionApp {
             .max();
         self.redraw_scheduler = OverlayRedrawScheduler::new(overlay_frame_interval(refresh_rate));
 
-        match create_monitor_window_and_surface(
-            event_loop,
+        let create = |w, h, x, y| {
+            let attrs = attributes(event_loop, w, h, x, y)?;
+            create_surface_from_attributes(event_loop, attrs)
+        };
+        match create(
             self.screen_width,
             self.screen_height,
             self.screen_x,
@@ -2562,7 +2646,7 @@ impl ApplicationHandler for SelectionApp {
                     mon.screen_y,
                 )
             };
-            match create_monitor_window_and_surface(event_loop, w, h, x, y) {
+            match create(w, h, x, y) {
                 Ok((window, surface, surface_size)) => {
                     let mon_rate = window
                         .current_monitor()
@@ -2587,6 +2671,19 @@ impl ApplicationHandler for SelectionApp {
             self.draw_monitor(monitor_index);
         }
     }
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+impl ApplicationHandler for SelectionApp {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.redraw_scheduler.dirty_monitors.is_empty() {
+            self.flush_cursor_redraws(event_loop, Instant::now());
+        }
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.initialize_monitors(event_loop, resolved_monitor_attributes);
+    }
 
     fn window_event(
         &mut self,
@@ -2603,13 +2700,8 @@ impl ApplicationHandler for SelectionApp {
                 self.cancelled = true;
                 self.close_overlay(event_loop);
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && event.physical_key
-                        == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape) =>
-            {
-                self.cancelled = true;
-                self.close_overlay(event_loop);
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.handle_key_input(event_loop, event.state, event.physical_key);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
@@ -2682,15 +2774,7 @@ impl ApplicationHandler for SelectionApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let new_pos = (position.x as i32, position.y as i32);
-                for redraw in self.cursor_redraws(OVERLAY_PLATFORM, monitor_index, new_pos) {
-                    match redraw {
-                        CursorRedraw::Present(idx) => self.redraw_scheduler.mark_dirty(idx),
-                        CursorRedraw::Request(idx) => self.request_redraw_for_monitor(idx),
-                    }
-                }
-                if cfg!(windows) {
-                    self.flush_cursor_redraws(event_loop, Instant::now());
-                }
+                self.move_cursor(event_loop, OVERLAY_PLATFORM, monitor_index, new_pos);
             }
             WindowEvent::RedrawRequested => self.draw_monitor(monitor_index),
             _ => {}
@@ -2733,7 +2817,7 @@ pub fn get_cursor_position() -> Result<(i32, i32), String> {
     // SAFETY: `point` is a valid mutable reference to a stack-allocated POINT.
     // GetCursorPos writes the cursor coordinates into it; no lifetime issues.
     unsafe {
-        GetCursorPos(&mut point).map_err(|e| format!("GetCursorPos failed: {e}"))?;
+        GetCursorPos(&mut point).map_err(overlay_error("GetCursorPos failed"))?;
     }
     Ok((point.x, point.y))
 }
@@ -2756,16 +2840,10 @@ type PackedScreenCaptureWithOrigin = (Vec<u32>, u32, u32, Option<(i32, i32)>);
 fn capture_screen_packed_with_origin_win32(
     raw_hmonitor: isize,
 ) -> Result<Win32PackedScreenCapture, String> {
-    use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetDeviceCaps, SelectObject,
-        DESKTOPHORZRES, DESKTOPVERTRES, DIB_RGB_COLORS, SRCCOPY,
-    };
+    use windows::Win32::Graphics::Gdi::{GetDeviceCaps, DESKTOPHORZRES, DESKTOPVERTRES};
 
-    // SAFETY: All GDI handles created below (`hdc_monitor`, `hdc_mem`, `hbm`) are checked
-    // for validity, restored via `SelectObject`, and deleted before return. `packed` is
-    // pre-allocated to `phys_w * phys_h` `u32` elements (`phys_w * phys_h * 4` bytes), matching
-    // the 32-bit top-down `BI_RGB` DIB written by `GetDIBits`, and `set_len` is called only
-    // after `GetDIBits` confirms all `phys_h` scanlines were written.
+    // SAFETY: monitor_dc returns an owned DC. Transfer it to capture_packed_dc
+    // immediately after reading the physical dimensions.
     unsafe {
         let monitor_info = crate::gdi::monitor_info(raw_hmonitor)?;
 
@@ -2777,20 +2855,32 @@ fn capture_screen_packed_with_origin_win32(
 
         let phys_w = GetDeviceCaps(Some(hdc_monitor), DESKTOPHORZRES);
         let phys_h = GetDeviceCaps(Some(hdc_monitor), DESKTOPVERTRES);
+        let packed = capture_packed_dc(hdc_monitor, phys_w, phys_h)?;
+        Ok((packed, phys_w as u32, phys_h as u32, origin))
+    }
+}
+
+/// # Safety
+/// Transfer a valid, owned monitor DC. This function releases it on success and error.
+#[cfg(windows)]
+unsafe fn capture_packed_dc(
+    hdc_monitor: windows::Win32::Graphics::Gdi::HDC,
+    phys_w: i32,
+    phys_h: i32,
+) -> Result<Vec<u32>, String> {
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, DeleteDC, DeleteObject, GetDIBits, DIB_RGB_COLORS, SRCCOPY,
+    };
+
+    // SAFETY: prepare_capture validates the DC and bitmap. The buffer holds one u32
+    // per top-down BI_RGB pixel and set_len follows a complete scanline read.
+    unsafe {
         if !crate::gdi::valid_monitor_size(phys_w, phys_h) {
             let _ = DeleteDC(hdc_monitor);
             return Err(format!("Invalid monitor physical size: {phys_w}x{phys_h}"));
         }
 
-        let hdc_mem = CreateCompatibleDC(Some(hdc_monitor));
-        if hdc_mem.is_invalid() {
-            let _ = DeleteDC(hdc_monitor);
-            return Err("CreateCompatibleDC failed".to_string());
-        }
-
-        let hbm = crate::gdi::capture_bitmap_or_cleanup(hdc_monitor, hdc_mem, phys_w, phys_h)?;
-
-        let old_obj = SelectObject(hdc_mem, hbm.into());
+        let (hdc_mem, hbm, old_obj) = crate::gdi::prepare_capture(hdc_monitor, phys_w, phys_h)?;
         let blt_res = BitBlt(
             hdc_mem,
             0,
@@ -2802,13 +2892,13 @@ fn capture_screen_packed_with_origin_win32(
             0,
             SRCCOPY,
         )
-        .map_err(|e| format!("BitBlt failed: {e}"));
+        .map_err(overlay_error("BitBlt failed"));
 
-        let pixel_count = (phys_w as usize) * (phys_h as usize);
-        let mut packed: Vec<u32> = Vec::with_capacity(pixel_count);
-        let dib_res = if let Err(e) = blt_res {
-            Err(e)
-        } else {
+        // GetDIBits requires the source bitmap to be deselected before reading.
+        let restored = crate::gdi::restore_bitmap(hdc_mem, old_obj);
+        let result = blt_res.and(restored).and_then(|()| {
+            let pixel_count = (phys_w as usize) * (phys_h as usize);
+            let mut packed: Vec<u32> = Vec::with_capacity(pixel_count);
             let mut bmi = crate::gdi::top_down_bitmap_info(phys_w, phys_h);
             let scan_lines = GetDIBits(
                 hdc_mem,
@@ -2819,21 +2909,14 @@ fn capture_screen_packed_with_origin_win32(
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            if scan_lines != phys_h {
-                Err("GetDIBits failed".to_string())
-            } else {
-                packed.set_len(pixel_count);
-                Ok(())
-            }
-        };
-
-        let _ = SelectObject(hdc_mem, old_obj);
-        let _ = DeleteObject(hbm.into());
+            crate::gdi::check_scanlines(scan_lines, phys_h)?;
+            packed.set_len(pixel_count);
+            Ok(packed)
+        });
         let _ = DeleteDC(hdc_mem);
+        let _ = DeleteObject(hbm.into());
         let _ = DeleteDC(hdc_monitor);
-
-        dib_res?;
-        Ok((packed, phys_w as u32, phys_h as u32, origin))
+        result
     }
 }
 
@@ -2856,9 +2939,11 @@ fn capture_screen_packed_with_origin(
         return Ok((packed, phys_w, phys_h, Some(origin)));
     }
 
-    let img = screen
-        .capture()
-        .map_err(|e| format!("Failed to capture screen: {}", e))?;
+    capture_screen_fallback(screen)
+}
+
+fn capture_screen_fallback(screen: &Screen) -> Result<PackedScreenCaptureWithOrigin, String> {
+    let img = crate::capture::screen_image(screen)?;
     let phys_w = img.width();
     let phys_h = img.height();
     let packed = pack_rgba_to_softbuffer(img.as_raw());
@@ -3015,7 +3100,13 @@ fn capture_monitors_for_selection() -> Result<(Vec<MonitorCapture>, Vec<Screen>,
         crate::portal::current_backend(),
         "Interactive region selection",
     )?;
-    let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
+    let screens = crate::capture::all_screens()?;
+    capture_selection_screens(&screens)
+}
+
+fn capture_selection_screens(
+    screens: &[Screen],
+) -> Result<(Vec<MonitorCapture>, Vec<Screen>, usize), String> {
     let screen_infos: Vec<_> = screens.iter().map(screen_layout_metadata).collect();
     #[cfg(windows)]
     let mut pre_captured = pre_capture_monitors(
@@ -3059,12 +3150,14 @@ fn capture_screen_at_cursor() -> Result<VirtualDesktopCapture, String> {
         crate::portal::current_backend(),
         "Interactive region selection",
     )?;
-    let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
-    if screens.is_empty() {
-        return Err("No screens found".to_string());
-    }
+    let screens = crate::capture::all_screens()?;
+    capture_at_position(&screens, get_cursor_position().ok())
+}
 
-    let cursor_pos = get_cursor_position().ok();
+fn capture_at_position(
+    screens: &[Screen],
+    cursor_pos: Option<(i32, i32)>,
+) -> Result<VirtualDesktopCapture, String> {
     let screen_index = preferred_screen_index(
         screens.iter().map(|screen| {
             let info = &screen.display_info;
@@ -3130,16 +3223,14 @@ where
 #[allow(dead_code)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
-    let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
-    if screens.is_empty() {
-        return Err("No screens found".to_string());
-    }
+    let screens = crate::capture::all_screens()?;
+    capture_virtual_screens(screens)
+}
 
+fn capture_virtual_screens(screens: Vec<Screen>) -> Result<VirtualDesktopCapture, String> {
     let mut captures = Vec::new();
     for screen in screens {
-        let img = screen
-            .capture()
-            .map_err(|e| format!("Failed to capture screen: {}", e))?;
+        let img = crate::capture::screen_image(&screen)?;
         captures.push((screen, img));
     }
 
@@ -3164,25 +3255,12 @@ fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
 
     let mut composite = vec![0u8; (total_width as usize) * (total_height as usize) * 4];
     for ((_, img), layout) in captures.iter().zip(layouts.iter()) {
-        let px = layout.physical_x as usize;
-        let py = layout.physical_y as usize;
-        let src = img.as_raw();
-        let src_w = img.width() as usize;
-        let src_h = img.height() as usize;
-
-        for row in 0..src_h {
-            let dst_y = py + row;
-            if dst_y >= total_height as usize {
-                break;
-            }
-            let dst_start = (dst_y * total_width as usize + px) * 4;
-            let src_start = row * src_w * 4;
-            let copy_len = src_w * 4;
-            if dst_start + copy_len <= composite.len() && src_start + copy_len <= src.len() {
-                composite[dst_start..dst_start + copy_len]
-                    .copy_from_slice(&src[src_start..src_start + copy_len]);
-            }
-        }
+        copy_monitor_pixels(
+            &mut composite,
+            (total_width, total_height),
+            img,
+            (layout.physical_x as u32, layout.physical_y as u32),
+        );
     }
 
     Ok(VirtualDesktopCapture {
@@ -3197,6 +3275,25 @@ fn capture_virtual_desktop() -> Result<VirtualDesktopCapture, String> {
     })
 }
 
+/// Clip at the desktop edges so a wider source row cannot overwrite the next row.
+fn copy_monitor_pixels(
+    desktop: &mut [u8],
+    (width, height): (u32, u32),
+    image: &screenshots::image::RgbaImage,
+    (x, y): (u32, u32),
+) {
+    let rows = image.height().min(height.saturating_sub(y));
+    let bytes = image.width().min(width.saturating_sub(x)) as usize * 4;
+    if bytes == 0 {
+        return;
+    }
+    for row in 0..rows as usize {
+        let dst = ((y as usize + row) * width as usize + x as usize) * 4;
+        let src = row * image.width() as usize * 4;
+        desktop[dst..dst + bytes].copy_from_slice(&image.as_raw()[src..src + bytes]);
+    }
+}
+
 #[allow(dead_code)]
 fn into_packed_background(rgba_data: Vec<u8>, packed_background: Vec<u32>) -> Vec<u32> {
     if !packed_background.is_empty() {
@@ -3209,40 +3306,67 @@ fn into_packed_background(rgba_data: Vec<u8>, packed_background: Vec<u32>) -> Ve
     }
 }
 
+/// The selected pixels and coordinates must refer to the same monitor.
+#[derive(Debug)]
+struct OverlaySelection {
+    region: Region,
+    monitor: usize,
+    pixels: Vec<u32>,
+    width: u32,
+    height: u32,
+}
+
+impl OverlaySelection {
+    fn into_image(self) -> Result<image::RgbaImage, String> {
+        crop_packed_region(self.width, self.height, &self.pixels, self.region)
+    }
+
+    fn into_recording(self, screens: Vec<Screen>) -> Result<(Screen, Region), String> {
+        let screen = screens
+            .into_iter()
+            .nth(self.monitor)
+            .ok_or_else(|| "Selected region does not fall on any screen".to_string())?;
+        Ok((screen, self.region))
+    }
+}
+
 /// Run and tear down the overlay before returning either selection result.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn run_selection_overlay<T>(
+fn run_selection_overlay(
     captures: Vec<MonitorCapture>,
     initial_active: usize,
-    extract: impl FnOnce(&mut SelectionApp) -> T,
-) -> Result<(Region, T), String> {
-    let event_loop = EventLoop::new().map_err(|e| format!("Failed to create event loop: {}", e))?;
+    mut builder: EventLoopBuilder<()>,
+) -> Result<OverlaySelection, String> {
+    let event_loop = builder
+        .build()
+        .map_err(overlay_error("Failed to create event loop"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = SelectionApp::with_monitors(captures, initial_active);
     event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("Event loop error: {}", e))?;
-    let result = finish_selection_overlay(app, extract);
+        .map_err(overlay_error("Event loop error"))?;
+    let result = finish_selection_overlay(app);
     flush_pending_win32_messages();
     result
 }
 
-fn finish_selection_overlay<T>(
-    mut app: SelectionApp,
-    extract: impl FnOnce(&mut SelectionApp) -> T,
-) -> Result<(Region, T), String> {
+fn finish_selection_overlay(mut app: SelectionApp) -> Result<OverlaySelection, String> {
     app.release_window();
-    let setup_error = app.setup_error.take();
-    let cancelled = app.cancelled;
-    let result = app.result;
-    let selected = extract(&mut app);
-    if let Some(err) = setup_error {
+    if let Some(err) = app.setup_error.take() {
         return Err(err);
     }
-    if cancelled {
+    if app.cancelled {
         return Err("Selection cancelled".to_string());
     }
-    Ok((result.ok_or("No region selected")?, selected))
+    let region = app.result.ok_or("No region selected")?;
+    let (pixels, width, height, monitor) = app.take_selected_monitor_capture();
+    Ok(OverlaySelection {
+        region,
+        monitor,
+        pixels,
+        width,
+        height,
+    })
 }
 
 /// Show the selection overlay on all monitors and return the cropped screenshot.
@@ -3253,12 +3377,8 @@ fn finish_selection_overlay<T>(
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn select_region() -> Result<image::RgbaImage, String> {
     let (captures, _screens, initial_active) = capture_monitors_for_selection()?;
-    let (region, (packed_background, width, height, _)) = run_selection_overlay(
-        captures,
-        initial_active,
-        SelectionApp::take_selected_monitor_capture,
-    )?;
-    crop_packed_region(width, height, &packed_background, region)
+    run_selection_overlay(captures, initial_active, EventLoop::builder())
+        .and_then(OverlaySelection::into_image)
 }
 
 /// Run the selection UI across all monitors and return the selected screen and
@@ -3268,14 +3388,8 @@ pub fn select_region() -> Result<image::RgbaImage, String> {
 pub fn select_region_for_recording() -> Result<(screenshots::Screen, Region), String> {
     let (captures, screens, initial_active) = capture_monitors_for_selection()?;
 
-    let (local_region, selected_monitor) =
-        run_selection_overlay(captures, initial_active, |app| app.selected_monitor)?;
-    let screen = screens
-        .into_iter()
-        .nth(selected_monitor)
-        .ok_or_else(|| "Selected region does not fall on any screen".to_string())?;
-
-    Ok((screen, local_region))
+    let selection = run_selection_overlay(captures, initial_active, EventLoop::builder());
+    selection?.into_recording(screens)
 }
 
 /// Find which screen contains the given logical cursor position.
@@ -4968,6 +5082,24 @@ mod tests {
                 assert_eq!(bounds.has_candidate(start, size), expected);
             }
         }
+    }
+
+    #[test]
+    fn fallback_only_scans_for_missing_separated_coordinates() {
+        let mut bounds = FallbackBounds::empty();
+        bounds.include(0, 100);
+        let mut calls = 0;
+        let mut scan = || {
+            calls += 1;
+            Some(150)
+        };
+        assert_eq!(bounds.resolve(Some(100), 120, 10, &mut scan), None);
+        assert_eq!(bounds.resolve(None, 10, 10, &mut scan), None);
+        assert_eq!(bounds.resolve(None, 120, 10, || None), None);
+        assert!(!bounds.has_candidate(30, 10));
+        assert_eq!(bounds.resolve(None, 120, 10, &mut scan), Some(150));
+        assert_eq!(calls, 1);
+        assert!(bounds.has_candidate(30, 10));
     }
 
     #[test]
@@ -8022,12 +8154,30 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn portable_capture_preserves_size_without_claiming_a_native_origin() {
+        let screen = Screen::all().unwrap().remove(0);
+        let expected = screen.capture().unwrap().dimensions();
+        let (packed, width, height, origin) = capture_screen_fallback(&screen).unwrap();
+        assert_eq!((width, height), expected);
+        assert_eq!(packed.len(), width as usize * height as usize);
+        assert_eq!(origin, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn test_overlay_perf_capture_screen_packed_win32_rejects_invalid_hmonitor() {
         let err = capture_screen_packed_win32(0).unwrap_err();
         assert!(
             err.contains("GetMonitorInfoW failed"),
             "unexpected error for null HMONITOR: {err}"
         );
+
+        // A stale native handle must also fail the screenshots fallback, even
+        // when the rest of the display metadata still identifies a screen.
+        let mut stale = Screen::all().unwrap().remove(0);
+        stale.display_info.raw_handle = Default::default();
+        let err = capture_screen_packed(&stale).unwrap_err();
+        assert!(err.starts_with("Failed to capture screen:"), "{err}");
     }
 
     #[cfg(windows)]
@@ -8517,6 +8667,78 @@ mod tests {
     }
 
     #[test]
+    fn windows_drag_axis_motion_limits_the_blit_to_the_moving_border() {
+        let last = OverlayDamage {
+            surface_size: Some((3840, 2160)),
+            start_pos: Some((100, 100)),
+            current_pos: Some((3700, 2000)),
+        };
+        let bounds = |width, start, end| {
+            let rects = monitor_present_damage_rects(
+                OverlayPlatform::Windows,
+                last,
+                width,
+                2160,
+                Some(start),
+                Some(end),
+            );
+            assert_eq!(rects.len(), 1);
+            let r = rects[0];
+            (r.x, r.y, r.width.get(), r.height.get())
+        };
+        assert_eq!(bounds(3840, (100, 100), (3701, 2000)), (3699, 99, 4, 1903));
+        assert_eq!(bounds(3840, (100, 100), (3700, 1999)), (99, 1998, 3603, 4));
+        assert_eq!(bounds(3841, (100, 100), (3701, 2000)), (0, 0, 3841, 2160));
+        assert_eq!(bounds(3840, (50, 100), (3701, 2000)), (49, 99, 3654, 1903));
+    }
+
+    #[test]
+    fn windows_drag_axis_motion_matches_full_render_across_anchor_and_edges() {
+        let background = [0; 20 * 12];
+        let anchor = Some((9, 6));
+        let render = |pos| {
+            let mut frame = background;
+            render_selection_overlay_frame(&mut frame, 20, 12, &background, 20, anchor, Some(pos));
+            frame
+        };
+        let mut visible = render((0, 0));
+        let mut last = OverlayDamage {
+            surface_size: Some((20, 12)),
+            start_pos: anchor,
+            current_pos: Some((0, 0)),
+        };
+        for end in [
+            (19, 0),
+            (19, 11),
+            (8, 11),
+            (8, 5),
+            (9, 5),
+            (9, 0),
+            (-1, 0),
+            (-1, 13),
+        ] {
+            let expected = render(end);
+            let rects = monitor_present_damage_rects(
+                OverlayPlatform::Windows,
+                last,
+                20,
+                12,
+                anchor,
+                Some(end),
+            );
+            assert_eq!(rects.len(), 1);
+            let r = rects[0];
+            for y in r.y..r.y + r.height.get() {
+                let start = (y * 20 + r.x) as usize;
+                let span = start..start + r.width.get() as usize;
+                visible[span.clone()].copy_from_slice(&expected[span]);
+            }
+            assert_eq!(visible, expected, "drag to {end:?}");
+            last.current_pos = Some(end);
+        }
+    }
+
+    #[test]
     fn crosshair_axis_motion_keeps_full_resize_and_drag_damage() {
         let last = OverlayDamage {
             surface_size: Some((20, 10)),
@@ -8920,9 +9142,12 @@ mod tests {
 
     #[test]
     fn test_multi_monitor_collect_monitor_captures_errors_and_fallback_origins() {
-        // Empty screen list returns error
-        let empty_err =
-            collect_monitor_captures_with(&[], None, false, |_| unreachable!()).unwrap_err();
+        let mut attempts = Vec::new();
+        let mut capture = |idx| {
+            attempts.push(idx);
+            Err(format!("screen {idx} failed"))
+        };
+        let empty_err = collect_monitor_captures_with(&[], None, false, &mut capture).unwrap_err();
         assert_eq!(empty_err, "No screens found");
 
         // All screens failing returns the last error
@@ -8930,10 +9155,9 @@ mod tests {
             (0, 0, 1920, 1080, 1.0, true),
             (1920, 0, 1920, 1080, 1.0, false),
         ];
-        let all_fail_err = collect_monitor_captures_with(&screens, None, false, |idx| {
-            Err(format!("screen {idx} failed"))
-        })
-        .unwrap_err();
+        let all_fail_err =
+            collect_monitor_captures_with(&screens, None, false, &mut capture).unwrap_err();
+        assert_eq!(attempts, [0, 1]);
         assert_eq!(all_fail_err, "screen 1 failed");
 
         // Fallback origins when native_origin is None and cursor is None (prefers primary at idx 1)
@@ -8990,13 +9214,17 @@ mod tests {
             app.selected_monitor = 1;
             app.result = Some(region);
             app.cancelled = cancelled;
-            let result = finish_selection_overlay(app, SelectionApp::take_selected_monitor_capture);
+            let result = finish_selection_overlay(app);
             if cancelled {
                 assert_eq!(result.unwrap_err(), "Selection cancelled");
             } else {
-                let (selected, capture) = result.unwrap();
-                assert_eq!(selected, region);
-                assert_eq!(capture, (vec![1; 64], 8, 8, 1));
+                let selected = result.unwrap();
+                assert_eq!(selected.region, region);
+                assert_eq!(selected.monitor, 1);
+                assert_eq!(selected.pixels, vec![1; 64]);
+                let image = selected.into_image().unwrap();
+                assert_eq!(image.dimensions(), (8, 8));
+                assert!(image.pixels().all(|pixel| pixel.0 == [0, 0, 1, 255]));
             }
         }
     }
@@ -9007,31 +9235,31 @@ mod tests {
         app.setup_error = Some("surface unavailable".into());
         app.cancelled = true;
         assert_eq!(
-            finish_selection_overlay(app, SelectionApp::take_selected_monitor_capture).unwrap_err(),
+            finish_selection_overlay(app).unwrap_err(),
             "surface unavailable"
         );
         let idle = SelectionApp::new(Vec::new(), 0, 0, 0, 0);
         assert_eq!(
-            finish_selection_overlay(idle, SelectionApp::take_selected_monitor_capture)
-                .unwrap_err(),
+            finish_selection_overlay(idle).unwrap_err(),
             "No region selected"
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     mod desktop {
         use super::*;
+        #[cfg(windows)]
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        #[cfg(target_os = "linux")]
+        use winit::platform::x11::EventLoopBuilderExtX11;
         use winit::{
             event::DeviceId,
-            platform::{
-                pump_events::{EventLoopExtPumpEvents, PumpStatus},
-                x11::EventLoopBuilderExtX11,
-            },
+            platform::pump_events::{EventLoopExtPumpEvents, PumpStatus},
             window::WindowId,
         };
 
         // Winit supplies the ActiveEventLoop during the initial non-blocking pump.
-        // Feed events directly to the handler, without sending mouse input to X11.
+        // Feed events directly to the handler without sending desktop input.
         struct Trace<F>(Option<F>);
 
         impl<F: FnOnce(&ActiveEventLoop)> ApplicationHandler for Trace<F> {
@@ -9042,20 +9270,71 @@ mod tests {
             fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
         }
 
-        fn x11_event_loop() -> EventLoop<()> {
-            EventLoop::builder()
-                .with_x11()
-                .with_any_thread(true)
-                .build()
-                .unwrap()
+        fn test_event_loop_builder() -> EventLoopBuilder<()> {
+            let mut builder = EventLoop::builder();
+            #[cfg(target_os = "linux")]
+            builder.with_x11();
+            builder.with_any_thread(true);
+            builder
         }
 
-        fn with_overlay(test: impl FnOnce(&ActiveEventLoop, SelectionApp, WindowId, WindowId)) {
-            if !crate::desktop_test::run_on_private_display() {
+        fn test_event_loop() -> EventLoop<()> {
+            test_event_loop_builder().build().unwrap()
+        }
+
+        #[cfg(target_os = "linux")]
+        use crate::desktop_test::run_on_private_display as in_test_process;
+
+        // Winit only permits one event loop per process. Isolate that state and
+        // bound the wait even if a platform callback gets stuck.
+        #[cfg(windows)]
+        fn in_test_process() -> bool {
+            const CHILD: &str = "RUSTSHOT_OVERLAY_TEST";
+            let thread = std::thread::current();
+            let test = thread.name().unwrap();
+            if std::env::var(CHILD).as_deref() == Ok(test) {
+                return true;
+            }
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, test)
+                .spawn()
+                .unwrap();
+            let status = crate::windows_test::wait_for_exit(&mut child, Duration::from_secs(30))
+                .expect("wait for the isolated overlay test");
+            assert!(status.success(), "{test} exited with {status}");
+            false
+        }
+
+        #[cfg(windows)]
+        fn hidden_attributes(
+            _: &ActiveEventLoop,
+            width: u32,
+            height: u32,
+            x: i32,
+            y: i32,
+        ) -> Result<WindowAttributes, String> {
+            let attrs = WindowAttributes::default()
+                .with_visible(false)
+                .with_active(false)
+                .with_decorations(false)
+                .with_position(PhysicalPosition::new(x, y))
+                .with_inner_size(PhysicalSize::new(width, height));
+            Ok(attrs)
+        }
+
+        fn with_active_loop(test: impl FnOnce(&ActiveEventLoop, SelectionApp) + Send) {
+            if !in_test_process() {
                 return;
             }
+            #[cfg(windows)]
+            crate::windows_test::on_hidden_desktop(|| pump_overlay(test));
+            #[cfg(target_os = "linux")]
+            pump_overlay(test);
+        }
 
-            let mut event_loop = x11_event_loop();
+        fn pump_overlay(test: impl FnOnce(&ActiveEventLoop, SelectionApp)) {
+            let mut event_loop = test_event_loop();
             let captures = (0..2)
                 .map(|index| MonitorCapture {
                     packed_background: vec![index as u32; 16 * 12],
@@ -9065,21 +9344,36 @@ mod tests {
                     origin_y: 0,
                 })
                 .collect();
-            let mut app = SelectionApp::with_monitors(captures, 0);
+            let app = SelectionApp::with_monitors(captures, 0);
             let mut trace = Trace(Some(move |active: &ActiveEventLoop| {
-                app.resumed(active);
-                assert_eq!(app.setup_error, None);
-                let first = app.window.as_ref().unwrap().id();
-                let second = app.extra_monitors[0].window.as_ref().unwrap().id();
-                app.resumed(active);
-                assert_eq!(app.find_monitor_by_window_id(first), Some(0));
-                assert_eq!(app.find_monitor_by_window_id(second), Some(1));
-                test(active, app, first, second);
+                test(active, app);
             }));
             assert!(matches!(
                 event_loop.pump_app_events(Some(Duration::ZERO), &mut trace),
                 PumpStatus::Exit(0)
             ));
+        }
+
+        fn with_overlay(
+            test: impl FnOnce(&ActiveEventLoop, SelectionApp, WindowId, WindowId) + Send,
+        ) {
+            with_active_loop(|active, mut app| {
+                #[cfg(windows)]
+                app.initialize_monitors(active, hidden_attributes);
+                #[cfg(target_os = "linux")]
+                app.resumed(active);
+                assert_eq!(app.setup_error, None);
+                let first = app.window.as_ref().unwrap().id();
+                let second = app.extra_monitors[0].window.as_ref().unwrap().id();
+                #[cfg(windows)]
+                for window in [&app.window, &app.extra_monitors[0].window] {
+                    assert_eq!(window.as_ref().unwrap().is_visible(), Some(false));
+                }
+                app.resumed(active);
+                assert_eq!(app.find_monitor_by_window_id(first), Some(0));
+                assert_eq!(app.find_monitor_by_window_id(second), Some(1));
+                test(active, app, first, second);
+            });
         }
 
         fn mouse(button: MouseButton, state: ElementState) -> WindowEvent {
@@ -9092,10 +9386,10 @@ mod tests {
 
         #[test]
         fn selection_entry_points_report_a_preexisting_event_loop() {
-            if !crate::desktop_test::run_on_private_display() {
+            if !in_test_process() {
                 return;
             }
-            let _event_loop = x11_event_loop();
+            let _event_loop = test_event_loop();
             for error in [
                 select_region().unwrap_err(),
                 select_region_for_recording().unwrap_err(),
@@ -9104,6 +9398,226 @@ mod tests {
             }
         }
 
+        #[cfg(windows)]
+        #[test]
+        fn native_monitor_attributes_select_the_requested_display_before_surface_creation() {
+            with_active_loop(|active, mut app| {
+                let position = active.available_monitors().next().unwrap().position();
+                app.screen_x = position.x;
+                app.screen_y = position.y;
+                app.extra_monitors.clear();
+                // This child owns its logger. Exercise size diagnostics on the initial frame.
+                log::set_max_level(log::LevelFilter::Debug);
+                app.initialize_monitors(active, |active, w, h, x, y| {
+                    let attrs = resolved_monitor_attributes(active, w, h, x, y)?;
+                    assert!(matches!(
+                        &attrs.fullscreen,
+                        Some(winit::window::Fullscreen::Borderless(Some(m))) if m.position() == PhysicalPosition::new(x, y)
+                    ));
+                    assert_eq!(attrs.cursor, winit::window::Cursor::Icon(CursorIcon::Crosshair));
+                    // Winit activates fullscreen windows even when initially hidden.
+                    Ok(attrs.with_fullscreen(None).with_visible(false).with_active(false)
+                        .with_window_level(WindowLevel::Normal).with_cursor(CursorIcon::Default))
+                });
+                assert_eq!(app.setup_error, None);
+                let window = app.window.as_ref().unwrap();
+                assert_eq!(window.is_visible(), Some(false));
+                assert_eq!(window.fullscreen(), None);
+                assert_eq!(app.damage.surface_size, Some((16, 12)));
+                app.window_event(active, window.id(), WindowEvent::CloseRequested);
+            });
+        }
+
+        #[test]
+        fn queued_redraw_awaits_paint_and_ignores_events_for_a_removed_monitor() {
+            with_overlay(|active, mut app, first, second| {
+                app.move_cursor(active, OverlayPlatform::Other, 1, (4, 5));
+                assert!(app.redraw_scheduler.dirty_monitors.is_empty());
+                assert_eq!(app.extra_monitors[0].damage.current_pos, None);
+                app.window_event(active, second, WindowEvent::RedrawRequested);
+                assert_eq!(app.extra_monitors[0].damage.current_pos, Some((4, 5)));
+                app.extra_monitors.clear();
+                assert_eq!(app.find_monitor_by_window_id(second), None);
+                let before = app.surface_size;
+                app.window_event(
+                    active,
+                    second,
+                    WindowEvent::Resized(PhysicalSize::new(1, 1)),
+                );
+                assert_eq!(app.surface_size, before);
+                app.window_event(active, first, WindowEvent::CloseRequested);
+            });
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn native_escape_message_cancels_the_private_overlay() {
+            use windows::Win32::{
+                Foundation::{HWND, LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN},
+            };
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle, WebWindowHandle};
+
+            fn win32_target(handle: RawWindowHandle) -> Option<HWND> {
+                match handle {
+                    RawWindowHandle::Win32(win) => Some(HWND(win.hwnd.get() as *mut _)),
+                    _ => None,
+                }
+            }
+
+            // Never interpret another backend's identifier as an HWND.
+            assert!(win32_target(WebWindowHandle::new(1).into()).is_none());
+
+            if !in_test_process() {
+                return;
+            }
+            crate::windows_test::on_hidden_desktop(|| {
+                let mut event_loop = test_event_loop();
+                let mut app = SelectionApp::new(vec![0; 16 * 12 * 4], 16, 12, 0, 0);
+                let mut setup = Trace(Some(|active: &ActiveEventLoop| {
+                    app.initialize_monitors(active, hidden_attributes);
+                }));
+                assert!(matches!(
+                    event_loop.pump_app_events(Some(Duration::ZERO), &mut setup),
+                    PumpStatus::Continue
+                ));
+                let window = app.window.as_ref().unwrap();
+                assert_eq!(window.is_visible(), Some(false));
+                let target = win32_target(window.window_handle().unwrap().as_raw())
+                    .expect("expected a Win32 overlay");
+                // SAFETY: Post VK_ESCAPE only to our live, hidden window on this
+                // non-input desktop. The scan code is 1 and the repeat count is 1.
+                unsafe {
+                    PostMessageW(Some(target), WM_KEYDOWN, WPARAM(0x1b), LPARAM(0x0001_0001))
+                        .unwrap();
+                }
+                assert!(matches!(
+                    event_loop.pump_app_events(Some(Duration::from_secs(1)), &mut app),
+                    PumpStatus::Exit(0)
+                ));
+                assert!(app.cancelled && app.window.is_none() && app.surface.is_none());
+            });
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn missing_monitor_exits_the_event_loop_with_a_setup_error() {
+            if !in_test_process() {
+                return;
+            }
+            let capture = MonitorCapture {
+                packed_background: vec![0; 4],
+                width: 2,
+                height: 2,
+                origin_x: i32::MIN,
+                origin_y: i32::MIN,
+            };
+            let error =
+                run_selection_overlay(vec![capture], 0, test_event_loop_builder()).unwrap_err();
+            assert!(error.contains("is no longer available"), "{error}");
+        }
+
+        #[test]
+        fn escape_cancels_only_on_press_and_releases_surfaces_during_a_drag() {
+            use winit::keyboard::{KeyCode, PhysicalKey};
+            with_overlay(|active, mut app, first, _| {
+                app.window_event(
+                    active,
+                    first,
+                    mouse(MouseButton::Left, ElementState::Pressed),
+                );
+                app.handle_key_input(
+                    active,
+                    ElementState::Pressed,
+                    PhysicalKey::Code(KeyCode::Enter),
+                );
+                app.handle_key_input(
+                    active,
+                    ElementState::Released,
+                    PhysicalKey::Code(KeyCode::Escape),
+                );
+                assert!(app.is_dragging && !app.cancelled && !active.exiting());
+                app.handle_key_input(
+                    active,
+                    ElementState::Pressed,
+                    PhysicalKey::Code(KeyCode::Escape),
+                );
+                assert!(app.cancelled && active.exiting());
+                assert!(app.window.is_none() && app.extra_monitors[0].window.is_none());
+                assert!(app.surface.is_none() && app.extra_monitors[0].surface.is_none());
+                assert!(app.result.is_none());
+            });
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn missing_primary_monitor_aborts_before_creating_an_overlay() {
+            with_active_loop(|active, mut app| {
+                app.screen_x = i32::MIN;
+                app.screen_y = i32::MIN;
+                assert!(active
+                    .available_monitors()
+                    .all(|m| m.position() != PhysicalPosition::new(app.screen_x, app.screen_y)));
+                app.resumed(active);
+                assert!(app.setup_error.unwrap().contains("is no longer available"));
+                assert!(app.window.is_none() && app.surface.is_none());
+                assert!(app.packed_background.is_empty());
+                assert!(app.extra_monitors[0].packed_background.is_empty());
+            });
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn secondary_surface_failure_releases_the_first_surface_and_all_pixels() {
+            with_active_loop(|active, mut app| {
+                app.initialize_monitors(active, |active, w, h, x, y| {
+                    if x == 0 {
+                        hidden_attributes(active, w, h, x, y)
+                    } else {
+                        Err("secondary unavailable".into())
+                    }
+                });
+                assert_eq!(app.setup_error.as_deref(), Some("secondary unavailable"));
+                assert!(app.window.is_none() && app.surface.is_none());
+                assert!(app.packed_background.is_empty());
+                assert!(app.extra_monitors[0].packed_background.is_empty());
+            });
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn moving_between_hidden_surfaces_restores_the_first_dib() {
+            with_overlay(|active, mut app, first, second| {
+                for id in [first, second] {
+                    let moved = WindowEvent::CursorMoved {
+                        device_id: DeviceId::dummy(),
+                        position: PhysicalPosition::new(4.5, 6.5),
+                    };
+                    app.window_event(active, id, moved);
+                    app.window_event(active, first, WindowEvent::RedrawRequested);
+                    app.window_event(active, second, WindowEvent::RedrawRequested);
+                    for (surface, window, background) in [
+                        (&mut app.surface, first, 0),
+                        (&mut app.extra_monitors[0].surface, second, 1),
+                    ] {
+                        let pixels = surface.as_mut().unwrap().buffer_mut().unwrap();
+                        assert_eq!(pixels.len(), 16 * 12);
+                        for (i, &pixel) in pixels.iter().enumerate() {
+                            let line = i % 16 == 4 || i / 16 == 6;
+                            let expected = if window == id && line {
+                                RED_CROSSHAIR
+                            } else {
+                                background
+                            };
+                            assert_eq!(pixel, expected, "pixel {i} on {window:?}");
+                        }
+                    }
+                }
+                app.window_event(active, second, WindowEvent::CloseRequested);
+            });
+        }
+
+        #[cfg(target_os = "linux")]
         #[test]
         fn missing_display_reports_enumeration_failure_before_selection() {
             if !crate::desktop_test::run_in_session("tty") {
@@ -9118,6 +9632,7 @@ mod tests {
             }
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn unsupported_x11_depth_propagates_through_each_capture_path() {
             if !crate::desktop_test::run_on_private_display_with_depth(30) {
@@ -9175,12 +9690,14 @@ mod tests {
                     second,
                     WindowEvent::Resized(PhysicalSize::new(1, 1)),
                 );
-                let (region, (pixels, width, height, monitor)) =
-                    finish_selection_overlay(app, SelectionApp::take_selected_monitor_capture)
-                        .unwrap();
-                assert_eq!(region, test_region(2, 3, 11, 8));
-                assert_eq!((width, height, monitor), (16, 12, 1));
-                assert_eq!(pixels, vec![1; 16 * 12]);
+                let selected = finish_selection_overlay(app).unwrap();
+                assert_eq!(selected.region, test_region(2, 3, 11, 8));
+                assert_eq!(
+                    (selected.width, selected.height, selected.monitor),
+                    (16, 12, 1)
+                );
+                assert_eq!(selected.pixels, vec![1; 16 * 12]);
+                assert_eq!(selected.into_image().unwrap().dimensions(), (11, 8));
             });
         }
 
@@ -9192,6 +9709,19 @@ mod tests {
                     app.monitor_count()
                 );
                 let size = |width| WindowEvent::Resized(PhysicalSize::new(width, 10));
+                #[cfg(windows)]
+                for (id, width) in [(first, 11), (second, 14)] {
+                    // A stale event must not resize either buffer before its client area changes.
+                    app.window_event(active, id, size(width));
+                    let window = if id == first {
+                        assert_eq!(app.damage.surface_size, Some((16, 12)));
+                        app.window.as_ref().unwrap()
+                    } else {
+                        assert_eq!(app.extra_monitors[0].damage.surface_size, Some((16, 12)));
+                        app.extra_monitors[0].window.as_ref().unwrap()
+                    };
+                    let _ = window.request_inner_size(PhysicalSize::new(width, 10));
+                }
                 for _ in 0..2 {
                     app.window_event(active, first, size(11));
                     app.window_event(active, second, size(14));
@@ -9202,8 +9732,7 @@ mod tests {
                 app.window_event(active, first, size(1));
                 assert!(app.surface.is_none());
                 assert_eq!(
-                    finish_selection_overlay(app, SelectionApp::take_selected_monitor_capture)
-                        .unwrap_err(),
+                    finish_selection_overlay(app).unwrap_err(),
                     "Selection cancelled"
                 );
             });
@@ -9212,6 +9741,14 @@ mod tests {
         #[test]
         fn overlay_schedules_one_final_redraw_and_cancels_on_right_click() {
             with_overlay(|active, mut app, first, _| {
+                active.set_control_flow(ControlFlow::Poll);
+                app.about_to_wait(active);
+                assert_eq!(active.control_flow(), ControlFlow::Poll);
+                app.redraw_scheduler.mark_dirty(0);
+                app.about_to_wait(active);
+                assert!(app.redraw_scheduler.dirty_monitors.is_empty());
+                assert_eq!(active.control_flow(), ControlFlow::Wait);
+                app.redraw_scheduler.next_frame_at = None;
                 let now = Instant::now();
                 app.redraw_scheduler.mark_dirty(0);
                 app.flush_cursor_redraws(active, now);
@@ -9449,6 +9986,79 @@ mod tests {
     }
 
     #[test]
+    fn missing_screens_fail_before_capture_or_composition() {
+        assert_eq!(
+            capture_selection_screens(&[]).unwrap_err(),
+            "No screens found"
+        );
+        assert_eq!(
+            capture_at_position(&[], Some((10, 20))).unwrap_err(),
+            "No screens found"
+        );
+        assert_eq!(
+            capture_virtual_screens(Vec::new()).unwrap_err(),
+            "No screens found"
+        );
+    }
+
+    #[test]
+    fn monitor_blit_clips_pixels_at_the_desktop_edges() {
+        let mut desktop = [0; 24];
+        let img = screenshots::image::RgbaImage::from_raw(2, 2, (1..=16).collect()).unwrap();
+        copy_monitor_pixels(&mut desktop, (3, 2), &img, (2, 0));
+        assert_eq!(&desktop[8..12], &[1, 2, 3, 4]);
+        assert_eq!(&desktop[12..20], &[0; 8]);
+        assert_eq!(&desktop[20..24], &[9, 10, 11, 12]);
+        copy_monitor_pixels(&mut desktop, (3, 2), &img, (0, 1));
+        assert_eq!(&desktop[12..20], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let before = desktop;
+        copy_monitor_pixels(&mut desktop, (3, 2), &img, (3, 0));
+        copy_monitor_pixels(&mut desktop, (3, 2), &img, (0, 2));
+        assert_eq!(desktop, before);
+    }
+
+    #[test]
+    fn overlay_errors_keep_the_operation_and_native_cause() {
+        let err = softbuffer::SoftBufferError::Unimplemented;
+        let expected = format!("Failed to create surface: {err}");
+        assert_eq!(overlay_error("Failed to create surface")(err), expected);
+        let err = winit::error::EventLoopError::RecreationAttempt;
+        let expected = format!("Event loop error: {err}");
+        assert_eq!(overlay_error("Event loop error")(err), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_physical_size_releases_the_owned_capture_dc() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject,
+        };
+        // SAFETY: Transfer the source DC once and retain ownership of its bitmap.
+        // A bitmap can be selected into only one memory DC at a time.
+        unsafe {
+            for (width, height) in [(0, 1), (2, -1)] {
+                let dc = CreateCompatibleDC(None);
+                assert!(!dc.is_invalid());
+                let bitmap = CreateCompatibleBitmap(dc, 2, 2);
+                assert!(!bitmap.is_invalid());
+                assert!(!SelectObject(dc, bitmap.into()).is_invalid());
+                let err = capture_packed_dc(dc, width, height).unwrap_err();
+                assert_eq!(
+                    err,
+                    format!("Invalid monitor physical size: {width}x{height}")
+                );
+                let other = CreateCompatibleDC(None);
+                assert!(!other.is_invalid());
+                let original = SelectObject(other, bitmap.into());
+                assert!(!original.is_invalid(), "capture kept the bitmap selected");
+                assert_eq!(SelectObject(other, original), bitmap.into());
+                assert!(DeleteObject(bitmap.into()).as_bool());
+                assert!(DeleteDC(other).as_bool());
+            }
+        }
+    }
+
+    #[test]
     fn test_live_screen_capture_helpers_when_display_available() {
         #[cfg(target_os = "linux")]
         if !crate::desktop_test::run_on_private_display() {
@@ -9456,7 +10066,7 @@ mod tests {
         }
 
         let capture_first = || {
-            let screens = Screen::all().map_err(|e| e.to_string())?;
+            let screens = crate::capture::all_screens()?;
             let first = screens.first().ok_or("No screens found")?;
             let capture = capture_screen_packed(first)?;
             #[cfg(windows)]
@@ -9467,9 +10077,9 @@ mod tests {
             }
             Ok::<_, String>(capture)
         };
-        #[cfg(target_os = "linux")]
-        let (packed, w, h) = capture_first().expect("capture the virtual display");
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux"))]
+        let (packed, w, h) = capture_first().expect("capture the test display");
+        #[cfg(not(any(windows, target_os = "linux")))]
         let Ok((packed, w, h)) = capture_first() else {
             return;
         };
@@ -9495,6 +10105,53 @@ mod tests {
             assert_eq!(mon_captures[active_idx].packed_background, packed);
             assert_eq!(pack_rgba_to_softbuffer(&vd_cap.rgba_data), packed);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn monitor_capture_keeps_recording_screen_aligned_after_a_stale_handle() {
+        let valid = Screen::all().unwrap().remove(0);
+        let mut stale = valid.clone();
+        stale.display_info.raw_handle = Default::default();
+        let (captures, screens, active) =
+            capture_selection_screens(&[stale.clone(), valid.clone()]).unwrap();
+        assert_eq!((captures.len(), screens.len(), active), (1, 1, 0));
+        let region = test_region(1, 2, 3, 4);
+        let mut app = SelectionApp::with_monitors(captures, active);
+        app.result = Some(region);
+        let selection = finish_selection_overlay(app).unwrap();
+        let (screen, local) = selection.into_recording(screens).unwrap();
+        assert_eq!(
+            screen.display_info.raw_handle,
+            valid.display_info.raw_handle
+        );
+        assert_eq!(local, region);
+        assert_eq!(
+            OverlaySelection {
+                monitor: 1,
+                region,
+                width: 0,
+                height: 0,
+                pixels: vec![]
+            }
+            .into_recording(vec![valid])
+            .unwrap_err(),
+            "Selected region does not fall on any screen"
+        );
+        let error = capture_selection_screens(&[stale]).unwrap_err();
+        assert!(error.starts_with("Failed to capture screen:"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cursor_capture_reports_ambiguous_overlapping_monitor_positions() {
+        let first = crate::capture::all_screens().unwrap().remove(0);
+        let mut overlapping = first.clone();
+        overlapping.display_info.x += 1;
+        overlapping.display_info.y += 1;
+        let cursor = (first.display_info.x, first.display_info.y);
+        let err = capture_at_position(&[first, overlapping], Some(cursor)).unwrap_err();
+        assert_eq!(err, "Failed to resolve physical screen positions");
     }
 
     // Regression: display-info 0.5 ids are HMONITOR values; every enumerated screen must capture.
@@ -9591,6 +10248,8 @@ mod tests {
         set_overlay_pixel(&mut buf, 2, 4, 2, 10, 10, 0xFF);
         restore_overlay_pixel(&mut buf, 2, &[1, 2, 3, 4], 2, 10, 10);
         assert_eq!(buf, vec![0u32; 4]);
+        restore_overlay_pixel(&mut buf, 2, &[1, 2, 3, 4, 5, 6], 3, 1, 1);
+        assert_eq!(buf, vec![0, 0, 0, 5]);
 
         // 6. update_selection_overlay_frame with short packed_background on crosshair restore
         let mut damage = OverlayDamage {
@@ -10059,21 +10718,24 @@ mod tests {
 
     #[test]
     fn pre_capture_monitors_defers_single_and_preserves_failed_slots() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let caller = std::thread::current().id();
-        for handles in [&[][..], &[7][..]] {
-            let deferred = pre_capture_monitors(handles.iter().copied(), |_| {
-                panic!("a lone monitor uses ordinary capture")
-            });
-            assert!(deferred.is_empty());
-        }
-        let captures = pre_capture_monitors([10, 20, 30].into_iter(), |x| {
+        let calls = AtomicUsize::new(0);
+        let capture = |x| {
             assert_ne!(std::thread::current().id(), caller);
+            calls.fetch_add(1, Ordering::Relaxed);
             if x == 20 {
                 Err("offline")
             } else {
                 Ok(x)
             }
-        });
+        };
+        for handles in [&[][..], &[7][..]] {
+            assert!(pre_capture_monitors(handles.iter().copied(), capture).is_empty());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let captures = pre_capture_monitors([10, 20, 30].into_iter(), capture);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert_eq!(captures, [Some(Ok(10)), Some(Err("offline")), Some(Ok(30))]);
     }
 }

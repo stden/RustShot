@@ -33,7 +33,7 @@ fn tray_startup_services_pending_gtk_callbacks_without_blocking() {
     }
 
     let mut event_loop = test_event_loop();
-    let mut app = crate::RustShotApp::new().unwrap();
+    let mut app = crate::RustShotApp::new(crate::settings::load_settings).unwrap();
     let completed = std::rc::Rc::new(std::cell::Cell::new(0));
     for _ in 0..2 {
         let count = completed.clone();

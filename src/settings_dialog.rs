@@ -14,7 +14,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, IShellItem, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::settings::{load_settings, save_settings, wide, Settings, SUPPORTED_FORMATS};
@@ -44,9 +46,6 @@ const CB_GETCURSEL: u32 = 0x0147;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
-
-// Win32 file dialog option: pick folders instead of files.
-const FOS_PICKFOLDERS: u32 = 0x20;
 
 /// Re-entry guard — only one settings dialog at a time.
 static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
@@ -94,27 +93,28 @@ pub fn show_settings_dialog() -> bool {
         return false; // already open
     }
 
-    std::thread::spawn(|| {
-        let _guard = DialogGuard;
-        if let Ok(exe) = std::env::current_exe() {
-            let mut command = std::process::Command::new(exe);
-            // The test executable must never recursively launch the entire test suite.
-            #[cfg(test)]
-            command.args([
-                "--exact",
-                "settings_dialog::tests::test_is_settings_dialog_child_env",
-            ]);
-            if let Ok(mut child) = command.env(SETTINGS_DIALOG_ENV_VAR, "1").spawn() {
-                let _ = child.wait();
-                return;
-            }
-        }
-        // Fallback if child process could not be spawned:
-        // SAFETY: `run_dialog` creates Win32 windows and runs a message loop on
-        // this dedicated thread.
-        unsafe { run_dialog() };
-    });
+    std::thread::spawn(|| run_dialog_worker(std::env::current_exe()));
     true
+}
+
+fn run_dialog_worker(exe: std::io::Result<PathBuf>) {
+    let _guard = DialogGuard;
+    if let Ok(exe) = exe {
+        let mut command = std::process::Command::new(exe);
+        // The test executable must never recursively launch the entire test suite.
+        #[cfg(test)]
+        command.args([
+            "--exact",
+            "settings_dialog::tests::test_is_settings_dialog_child_env",
+        ]);
+        if let Ok(mut child) = command.env(SETTINGS_DIALOG_ENV_VAR, "1").spawn() {
+            let _ = child.wait();
+            return;
+        }
+    }
+    // SAFETY: This fallback runs on the dedicated worker thread before COM
+    // initialization, just like the normal child process entry point.
+    unsafe { run_dialog() };
 }
 
 /// Create the dialog window and run its message loop (must be called on its own thread).
@@ -192,7 +192,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
-            handle_command(hwnd, id);
+            handle_command(hwnd, id, load_settings, save_settings);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -223,25 +223,33 @@ unsafe fn handle_browse_with(
     }
 }
 
+/// Only replace fields that have controls in the dialog. Shortcuts and unknown
+/// fields may have changed on disk while the user was editing the dialog.
+fn merge_dialog_edits(edited: Settings, saved: Settings) -> Settings {
+    Settings {
+        hotkeys: saved.hotkeys,
+        extra_fields: saved.extra_fields,
+        ..edited
+    }
+}
+
 /// Dispatch a WM_COMMAND message by control ID.
 ///
 /// # Safety
 ///
 /// `hwnd` must be a valid dialog window containing the expected child controls.
 #[cfg_attr(coverage_nightly, coverage(off))]
-unsafe fn handle_command(hwnd: HWND, id: i32) {
+unsafe fn handle_command(
+    hwnd: HWND,
+    id: i32,
+    load: impl FnOnce() -> Settings,
+    save: impl FnOnce(&Settings) -> Result<(), String>,
+) {
     handle_command_with(
         hwnd,
         id,
         |owner| unsafe { browse_folder(owner) },
-        |edited| {
-            // The dialog has no controls for keyboard shortcuts or future settings.
-            let mut merged = edited.clone();
-            let saved = load_settings();
-            merged.hotkeys = saved.hotkeys;
-            merged.extra_fields = saved.extra_fields;
-            save_settings(&merged)
-        },
+        |edited| save(&merge_dialog_edits(edited, load())),
         crate::sync_autorun,
         |owner, msg| unsafe { show_error(owner, msg) },
     );
@@ -251,7 +259,7 @@ unsafe fn handle_command_with(
     hwnd: HWND,
     id: i32,
     browse: impl FnOnce(HWND) -> Option<PathBuf>,
-    save: impl FnOnce(&Settings) -> Result<(), String>,
+    save: impl FnOnce(Settings) -> Result<(), String>,
     sync_autorun: impl FnOnce(bool),
     on_error: impl FnOnce(HWND, &str),
 ) {
@@ -260,10 +268,11 @@ unsafe fn handle_command_with(
         IDC_RECORDINGS_BROWSE => handle_browse_with(hwnd, IDC_RECORDINGS_EDIT, browse),
         IDC_SAVE_BTN => match read_controls(hwnd) {
             Ok(settings) => {
-                if let Err(e) = save(&settings) {
+                let auto_start = settings.auto_start;
+                if let Err(e) = save(settings) {
                     on_error(hwnd, &format!("Failed to save: {e}"));
                 } else {
-                    sync_autorun(settings.auto_start);
+                    sync_autorun(auto_start);
                     let _ = DestroyWindow(hwnd);
                 }
             }
@@ -566,17 +575,35 @@ unsafe fn read_controls(hwnd: HWND) -> Result<Settings, String> {
 /// `GetDisplayName` is freed via `CoTaskMemFree` before returning.
 #[cfg_attr(coverage_nightly, coverage(off))]
 unsafe fn browse_folder(owner: HWND) -> Option<PathBuf> {
+    browse_folder_with(|dialog| folder_selection(dialog, dialog.Show(Some(owner))))
+}
+
+/// Read a selection only after Show succeeded. Cancellation and a missing
+/// result both leave the current folder unchanged.
+///
+/// # Safety
+/// The picker must belong to the calling thread's active COM apartment.
+unsafe fn folder_selection(
+    dialog: &IFileOpenDialog,
+    shown: windows::core::Result<()>,
+) -> Option<IShellItem> {
+    shown.ok()?;
+    dialog.GetResult().ok()
+}
+
+/// # Safety
+///
+/// COM must be initialized on this thread through the entire selection.
+unsafe fn browse_folder_with(
+    select: impl FnOnce(&IFileOpenDialog) -> Option<IShellItem>,
+) -> Option<PathBuf> {
     let dialog: IFileOpenDialog =
         CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
 
-    let mut options = dialog.GetOptions().ok()?;
-    options.0 |= FOS_PICKFOLDERS;
-    dialog.SetOptions(options).ok()?;
+    let options = dialog.GetOptions().ok()?;
+    dialog.SetOptions(options | FOS_PICKFOLDERS).ok()?;
 
-    // Show returns HRESULT_FROM_WIN32(ERROR_CANCELLED) when user cancels.
-    dialog.Show(Some(owner)).ok()?;
-
-    let result = dialog.GetResult().ok()?;
+    let result = select(&dialog)?;
     let display_name = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
     let path_str = display_name.to_string().ok();
     CoTaskMemFree(Some(display_name.0 as *const core::ffi::c_void));
@@ -625,8 +652,27 @@ unsafe fn get_control_text(parent: HWND, id: i32) -> String {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn saving_dialog_edits_keeps_the_latest_shortcuts_and_unknown_fields() {
+        let edited = build_settings_from_inputs("C:\\shots", "D:\\movies", 1, "60", true).unwrap();
+        let mut saved = Settings::default();
+        saved.hotkeys.screenshot = "Ctrl+F10".to_owned();
+        saved
+            .extra_fields
+            .insert("future".into(), r#"{"enabled":true}"#.into());
+        let merged = merge_dialog_edits(edited.clone(), saved.clone());
+        assert_eq!(
+            merged,
+            Settings {
+                hotkeys: saved.hotkeys,
+                extra_fields: saved.extra_fields,
+                ..edited
+            }
+        );
+    }
 
     // --- wide() tests (function lives in settings.rs, tested here for Win32 context) ---
 
@@ -870,12 +916,52 @@ mod tests {
 
     #[test]
     fn blocking_dialog_releases_guard_on_quit() {
-        let _lock = DIALOG_TEST.lock().unwrap();
-        DIALOG_OPEN.store(true, Ordering::SeqCst);
-        // SAFETY: Quit only this test thread's message loop without user input.
-        unsafe { PostQuitMessage(0) };
-        show_settings_dialog_blocking();
-        assert!(!DIALOG_OPEN.load(Ordering::SeqCst));
+        crate::windows_test::on_hidden_desktop(|| {
+            DIALOG_OPEN.store(true, Ordering::SeqCst);
+            // SAFETY: Quit only this test thread's message loop without user input.
+            unsafe { PostQuitMessage(0) };
+            show_settings_dialog_blocking();
+            assert!(!DIALOG_OPEN.load(Ordering::SeqCst));
+        });
+    }
+
+    #[test]
+    fn failed_child_and_fallback_creation_release_the_dialog_guard() {
+        static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn reject_create(
+            hwnd: HWND,
+            message: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if message == WM_NCCREATE {
+                ATTEMPTED.store(true, Ordering::SeqCst);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, message, wp, lp)
+        }
+
+        crate::windows_test::on_hidden_desktop(|| {
+            // The test runs in a dedicated process. Reject the fallback window
+            // during creation, before its controls or message loop can start.
+            let class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(reject_create),
+                lpszClassName: w!("RustShotSettingsWnd"),
+                ..Default::default()
+            };
+            assert_ne!(unsafe { RegisterClassExW(&class) }, 0);
+            let dir = tempfile::tempdir().unwrap();
+            for exe in [
+                Ok(dir.path().join("missing.exe")),
+                Err(std::io::Error::other("cannot resolve executable")),
+            ] {
+                DIALOG_OPEN.store(true, Ordering::SeqCst);
+                run_dialog_worker(exe);
+                assert!(ATTEMPTED.swap(false, Ordering::SeqCst));
+                assert!(!DIALOG_OPEN.load(Ordering::SeqCst));
+            }
+        });
     }
 
     #[test]
@@ -913,20 +999,99 @@ mod tests {
         assert!(!DIALOG_OPEN.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn show_settings_dialog_returns_early_when_dialog_is_already_open() {
+    pub(crate) fn with_open_dialog<T>(action: impl FnOnce() -> T) -> T {
         let _lock = DIALOG_TEST.lock().unwrap();
         DIALOG_OPEN.store(true, Ordering::SeqCst);
-        assert!(!show_settings_dialog());
+        let _guard = DialogGuard;
+        let result = action();
         assert!(DIALOG_OPEN.load(Ordering::SeqCst));
-        DIALOG_OPEN.store(false, Ordering::SeqCst);
+        result
     }
 
-    // --- FOS_PICKFOLDERS constant ---
+    #[test]
+    fn show_settings_dialog_returns_early_when_dialog_is_already_open() {
+        with_open_dialog(|| {
+            crate::tests::dispatch_settings();
+            assert!(!show_settings_dialog());
+        });
+    }
 
     #[test]
-    fn fos_pickfolders_value_is_0x20() {
-        assert_eq!(FOS_PICKFOLDERS, 0x20);
+    fn native_picker_cancellation_and_save_warning_leave_edits_intact() {
+        use crate::windows_test::{cancel_modal, on_hidden_desktop};
+        // SAFETY: The owner, modal windows and COM apartment belong to this
+        // isolated desktop thread. No command can persist settings.
+        on_hidden_desktop(|| unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPED,
+                0,
+                0,
+                460,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            create_controls(hwnd);
+            let edited =
+                build_settings_from_inputs(r"C:\Shots", r"C:\Movies", 0, "48", false).unwrap();
+            populate_controls(hwnd, &edited);
+            let mut attempts = Vec::new();
+            for id in [IDC_SCREENSHOTS_BROWSE, IDC_SAVE_BTN] {
+                cancel_modal(|| {
+                    handle_command(hwnd, id, Settings::default, |settings| {
+                        attempts.push(settings.clone());
+                        Err("disk full".into())
+                    });
+                });
+                assert_eq!(read_controls(hwnd).unwrap(), edited);
+            }
+            assert_eq!(attempts, [edited]);
+            DestroyWindow(hwnd).unwrap();
+            CoUninitialize();
+        });
+    }
+
+    #[test]
+    fn folder_picker_uses_folder_mode_and_preserves_a_unicode_shell_path() {
+        use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("テスト folder 📷");
+        std::fs::create_dir(&path).unwrap();
+        let name = wide(path.to_str().unwrap());
+
+        // SAFETY: Create and release the picker and shell item on a fresh STA
+        // thread. Supply a real shell item without showing a modal window.
+        let (options, selected, cancelled, missing) = std::thread::spawn(move || unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let mut options = None;
+            let selected = browse_folder_with(|dialog| {
+                options = dialog.GetOptions().ok();
+                SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None).ok()
+            });
+            let cancelled = browse_folder_with(|_| None);
+            // Report a successful Show without displaying UI. The real COM
+            // picker has no selection, so GetResult must yield no path.
+            let missing = browse_folder_with(|dialog| folder_selection(dialog, Ok(())));
+            CoUninitialize();
+            (options, selected, cancelled, missing)
+        })
+        .join()
+        .unwrap();
+        assert!(options.unwrap().contains(FOS_PICKFOLDERS));
+        assert_eq!(
+            selected.unwrap().canonicalize().unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert!(cancelled.is_none());
+        assert!(missing.is_none());
     }
 
     #[test]
@@ -995,41 +1160,54 @@ mod tests {
             populate_controls(hwnd, &custom_autostart);
             assert_eq!(read_controls(hwnd).unwrap(), custom_autostart);
 
-            // Browse & Save commands via handle_command_with
-            handle_command_with(
-                hwnd,
-                IDC_SCREENSHOTS_BROWSE,
-                |_| Some(PathBuf::from("C:\\BrowsedShots")),
-                |_| Ok(()),
-                |_| {},
-                |_, _| {},
+            // Observe every side effect so a cancelled browse or failed save
+            // cannot silently change startup settings or persist invalid data.
+            let dispatch =
+                |window, id, selection: Option<PathBuf>, save_result: Result<(), String>| {
+                    let mut saved = None;
+                    let mut synced = None;
+                    let mut error = None;
+                    handle_command_with(
+                        window,
+                        id,
+                        |_| selection,
+                        |settings| {
+                            saved = Some(settings);
+                            save_result
+                        },
+                        |value| synced = Some(value),
+                        |_, msg| error = Some(msg.to_owned()),
+                    );
+                    (saved, synced, error)
+                };
+            let browsed = PathBuf::from("C:\\BrowsedShots");
+            assert_eq!(
+                dispatch(hwnd, IDC_SCREENSHOTS_BROWSE, Some(browsed.clone()), Ok(())),
+                (None, None, None)
             );
             assert_eq!(
                 get_control_text(hwnd, IDC_SCREENSHOTS_EDIT),
                 "C:\\BrowsedShots"
             );
 
-            handle_command_with(
-                hwnd,
-                IDC_RECORDINGS_BROWSE,
-                |_| None,
-                |_| Ok(()),
-                |_| {},
-                |_, _| {},
+            assert_eq!(
+                dispatch(hwnd, IDC_RECORDINGS_BROWSE, None, Ok(())),
+                (None, None, None)
             );
             assert_eq!(get_control_text(hwnd, IDC_RECORDINGS_EDIT), "C:\\TestRecs");
 
             // Save error branch
-            let mut recorded_err = String::new();
-            handle_command_with(
-                hwnd,
-                IDC_SAVE_BTN,
-                |_| None,
-                |_| Err("disk full".to_string()),
-                |_| {},
-                |_, msg| recorded_err = msg.to_string(),
+            assert_eq!(
+                dispatch(hwnd, IDC_SAVE_BTN, None, Err("disk full".to_string())),
+                (
+                    Some(Settings {
+                        screenshots_dir: browsed,
+                        ..custom_autostart.clone()
+                    }),
+                    None,
+                    Some("Failed to save: disk full".to_string())
+                )
             );
-            assert_eq!(recorded_err, "Failed to save: disk full");
 
             // Empty control text & unknown control ID branches
             set_control_text(hwnd, IDC_SCREENSHOTS_EDIT, "");
@@ -1039,25 +1217,18 @@ mod tests {
             assert!(read_controls(hwnd).is_err());
 
             // Save validation error branch
-            recorded_err.clear();
-            handle_command_with(
-                hwnd,
-                IDC_SAVE_BTN,
-                |_| None,
-                |_| Ok(()),
-                |_| {},
-                |_, msg| recorded_err = msg.to_string(),
+            assert_eq!(
+                dispatch(hwnd, IDC_SAVE_BTN, None, Ok(())),
+                (None, None, Some(read_controls(hwnd).unwrap_err()))
             );
-            assert!(!recorded_err.is_empty());
 
             // Missing auto-start control branch in read_controls
-            if let Ok(check) = GetDlgItem(Some(hwnd), IDC_AUTOSTART_CHECK) {
-                let _ = DestroyWindow(check);
-                assert_eq!(
-                    read_controls(hwnd).unwrap_err(),
-                    "Cannot read auto-start control."
-                );
-            }
+            let check = GetDlgItem(Some(hwnd), IDC_AUTOSTART_CHECK).unwrap();
+            DestroyWindow(check).unwrap();
+            assert_eq!(
+                read_controls(hwnd).unwrap_err(),
+                "Cannot read auto-start control."
+            );
 
             // Unknown command ID & Cancel button command (destroys window and posts WM_QUIT)
             SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(9999)), Some(LPARAM(0)));
@@ -1085,16 +1256,10 @@ mod tests {
             );
             let hwnd2 = hwnd2.expect("Failed to create the second settings test window");
             populate_controls(hwnd2, &custom_autostart);
-            let mut synced_autostart = None;
-            handle_command_with(
-                hwnd2,
-                IDC_SAVE_BTN,
-                |_| None,
-                |_| Ok(()),
-                |enabled| synced_autostart = Some(enabled),
-                |_, _| {},
+            assert_eq!(
+                dispatch(hwnd2, IDC_SAVE_BTN, None, Ok(())),
+                (Some(custom_autostart.clone()), Some(true), None)
             );
-            assert_eq!(synced_autostart, Some(true));
 
             let hwnd3 = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),

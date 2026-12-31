@@ -176,7 +176,7 @@ mod tests {
             return;
         }
 
-        let mut app = crate::RustShotApp::new().unwrap();
+        let mut app = crate::RustShotApp::new(crate::settings::load_settings).unwrap();
         let first = RgbaImage::from_pixel(1, 1, Rgba([1, 2, 3, 255]));
         app.selection_image_sender.send(Ok(Some(first))).unwrap();
         app.receive_selection_result();
@@ -193,7 +193,10 @@ mod tests {
             .send(Ok(Some(RgbaImage::new(0, 0))))
             .unwrap();
         app.receive_selection_result();
-        app.handle_window_capture();
+        app.handle_window_capture(
+            crate::settings::load_settings(),
+            crate::capture::capture_active_window_image,
+        );
         assert_eq!(reader.get_image().unwrap().bytes.as_ref(), &[1, 2, 3, 255]);
 
         let second = RgbaImage::from_pixel(1, 1, Rgba([4, 5, 6, 255]));

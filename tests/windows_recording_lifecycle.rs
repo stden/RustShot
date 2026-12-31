@@ -3,6 +3,10 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[path = "support/watchdog.rs"]
+mod watchdog;
+use watchdog::wait_for_exit;
+
 fn validate_probe(output: &str, expected: (u32, u32)) -> Result<(), String> {
     let fields: std::collections::BTreeMap<_, _> = output
         .lines()
@@ -38,32 +42,6 @@ fn validate_probe(output: &str, expected: (u32, u32)) -> Result<(), String> {
         return Err("Recording must have a finite, non-zero duration".into());
     }
     Ok(())
-}
-
-fn wait_for_child(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::ExitStatus, String> {
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Cannot wait for recording test: {error}"));
-            }
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            child.wait().map_err(|error| error.to_string())?;
-            return Err(format!(
-                "Timed out after {timeout:?}; child killed and reaped"
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 struct RecordingTestDirectory {
@@ -129,7 +107,7 @@ fn watchdog_kills_and_reaps_a_stalled_child() {
         .spawn()
         .unwrap();
     let started = std::time::Instant::now();
-    let error = wait_for_child(&mut child, Duration::from_millis(40)).unwrap_err();
+    let error = wait_for_exit(&mut child, Duration::from_millis(40)).unwrap_err();
     assert!(error.contains("Timed out"), "{error}");
     assert!(child.try_wait().unwrap().is_some());
     assert!(started.elapsed() < Duration::from_secs(3));
@@ -165,7 +143,7 @@ fn windows_recording_lifecycle() {
         .env(CHILD_DIRECTORY, &directory.path)
         .spawn()
         .expect("recording test child must start");
-    let result = wait_for_child(&mut child, Duration::from_secs(30));
+    let result = wait_for_exit(&mut child, Duration::from_secs(30));
     drop(directory);
     assert!(
         !path.exists(),

@@ -14,6 +14,8 @@ use image::ImageFormat;
 use screenshots::Screen;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use windows::Win32::Graphics::Gdi::{HBITMAP, HDC, HGDIOBJ};
 
 /// Supported output image formats.
 #[derive(Debug, Clone, Copy, Default)]
@@ -272,7 +274,7 @@ pub fn capture_screenshot_in_dir(
             );
         }
     }
-    let screens = Screen::all().map_err(|e| format!("Failed to get screens: {}", e))?;
+    let screens = all_screens()?;
     let idx = match screen_index {
         Some(requested) => resolve_screen_index(screens.len(), Some(requested))?,
         None => screen_at_cursor(&screens, crate::selection::get_cursor_position().ok())?,
@@ -282,9 +284,7 @@ pub fn capture_screenshot_in_dir(
         screens.len(),
         Some(idx),
         || {
-            let captured = screens[idx]
-                .capture()
-                .map_err(|e| format!("Failed to capture screen: {}", e))?;
+            let captured = screen_image(&screens[idx])?;
             captured_rgba(captured.width(), captured.height(), captured.into_raw())
         },
         output,
@@ -503,6 +503,7 @@ fn validate_window_capture_rect(
     let byte_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
         .ok_or_else(|| "Window frame size overflow".to_string())?;
     Ok((width, height, width_i32, height_i32, byte_len))
 }
@@ -516,12 +517,89 @@ fn validate_window_scanlines(read: i32, requested: i32) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+#[derive(Default)]
+struct WindowBitmap {
+    screen: HDC,
+    memory: HDC,
+    bitmap: HBITMAP,
+}
+
+#[cfg(windows)]
+impl WindowBitmap {
+    /// # Safety
+    /// Transfer the DC from GetDC(None) and freshly allocated GDI handles, or
+    /// their invalid sentinels. Selection must return the previous object.
+    unsafe fn capture(
+        screen: HDC,
+        create_dc: impl FnOnce(HDC) -> HDC,
+        create_bitmap: impl FnOnce(HDC) -> HBITMAP,
+        select: impl FnOnce(HDC, HBITMAP) -> HGDIOBJ,
+        blit: impl FnOnce(HDC, HDC) -> windows::core::Result<()>,
+    ) -> Result<Self, String> {
+        if screen.is_invalid() {
+            return Err("Failed to acquire screen DC".to_string());
+        }
+        let mut frame = Self {
+            screen,
+            ..Self::default()
+        };
+        frame.memory = create_dc(screen);
+        if frame.memory.is_invalid() {
+            return Err("Failed to create compatible DC".to_string());
+        }
+        frame.bitmap = create_bitmap(screen);
+        if frame.bitmap.is_invalid() {
+            return Err("Failed to create compatible bitmap".to_string());
+        }
+        let old = select(frame.memory, frame.bitmap);
+        if old.is_invalid() {
+            return Err("Failed to select bitmap into DC".to_string());
+        }
+        let copied = blit(frame.memory, screen);
+        // GetDIBits requires the bitmap to be deselected before reading.
+        crate::gdi::restore_bitmap(frame.memory, old)?;
+        copied.map_err(|error| format!("BitBlt failed: {error}"))?;
+        Ok(frame)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowBitmap {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, ReleaseDC};
+        // SAFETY: Release only successfully acquired handles, including on early returns.
+        unsafe {
+            if !self.memory.is_invalid() {
+                let _ = DeleteDC(self.memory);
+            }
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(self.bitmap.into());
+            }
+            if !self.screen.is_invalid() {
+                let _ = ReleaseDC(None, self.screen);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::RgbaImage, String> {
+    // SAFETY: GetDC(None) supplies the screen DC or its null failure sentinel.
+    unsafe { capture_window_with_dc(hwnd, || windows::Win32::Graphics::Gdi::GetDC(None)) }
+}
+
+/// # Safety
+/// `get_dc` must transfer the result of GetDC(None) or a null handle.
+#[cfg(windows)]
+unsafe fn capture_window_with_dc(
+    hwnd: windows::Win32::Foundation::HWND,
+    get_dc: fn() -> HDC,
+) -> Result<image::RgbaImage, String> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, ReleaseDC, SelectObject, DIB_RGB_COLORS, SRCCOPY,
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, GetDIBits, SelectObject,
+        DIB_RGB_COLORS, SRCCOPY,
     };
 
     // SAFETY: Win32 GDI calls (GetWindowRect, BitBlt, GetDIBits) require no special
@@ -543,48 +621,33 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
             validate_window_capture_rect(rect.left, rect.top, rect.right, rect.bottom)?;
         let (left, top) = (rect.left, rect.top);
 
-        let hdc_screen = GetDC(None);
-        if hdc_screen.is_invalid() {
-            return Err("Failed to acquire screen DC".to_string());
-        }
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        if hdc_mem.is_invalid() {
-            let _ = ReleaseDC(None, hdc_screen);
-            return Err("Failed to create compatible DC".to_string());
-        }
-        let hbm = CreateCompatibleBitmap(hdc_screen, width_i32, height_i32);
-        if hbm.is_invalid() {
-            let _ = DeleteDC(hdc_mem);
-            let _ = ReleaseDC(None, hdc_screen);
-            return Err("Failed to create compatible bitmap".to_string());
-        }
-        let old_obj = SelectObject(hdc_mem, hbm.into());
-        if old_obj.is_invalid() {
-            let _ = DeleteObject(hbm.into());
-            let _ = DeleteDC(hdc_mem);
-            let _ = ReleaseDC(None, hdc_screen);
-            return Err("Failed to select bitmap into DC".to_string());
-        }
-
-        let _ = BitBlt(
-            hdc_mem,
-            0,
-            0,
-            width_i32,
-            height_i32,
-            Some(hdc_screen),
-            left,
-            top,
-            SRCCOPY,
-        );
+        let frame = WindowBitmap::capture(
+            get_dc(),
+            |screen| CreateCompatibleDC(Some(screen)),
+            |screen| CreateCompatibleBitmap(screen, width_i32, height_i32),
+            |memory, bitmap| SelectObject(memory, bitmap.into()),
+            |memory, screen| {
+                BitBlt(
+                    memory,
+                    0,
+                    0,
+                    width_i32,
+                    height_i32,
+                    Some(screen),
+                    left,
+                    top,
+                    SRCCOPY,
+                )
+            },
+        )?;
 
         // Read pixels via GetDIBits
         let mut bmi = crate::gdi::top_down_bitmap_info(width_i32, height_i32);
 
         let mut pixels = Vec::<u8>::with_capacity(byte_len);
         let scan_lines = GetDIBits(
-            hdc_mem,
-            hbm,
+            frame.memory,
+            frame.bitmap,
             0,
             height,
             Some(pixels.as_mut_ptr() as *mut _),
@@ -592,11 +655,7 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
             DIB_RGB_COLORS,
         );
 
-        // Cleanup GDI objects
-        SelectObject(hdc_mem, old_obj);
-        let _ = DeleteObject(hbm.into());
-        let _ = DeleteDC(hdc_mem);
-        let _ = ReleaseDC(None, hdc_screen);
+        drop(frame);
 
         validate_window_scanlines(scan_lines, height_i32)?;
 
@@ -604,12 +663,21 @@ fn capture_window_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Result<image::
         // (`byte_len` bytes) were written into `pixels`.
         pixels.set_len(byte_len);
 
-        // Convert BGRA → RGBA and force opaque alpha (GDI 32-bpp BitBlt can leave alpha=0)
-        bgra_to_opaque_rgba(&mut pixels);
-
-        image::RgbaImage::from_raw(width, height, pixels)
-            .ok_or_else(|| "Failed to create image from captured pixels".to_string())
+        opaque_window_image(width, height, pixels)
     }
+}
+
+/// GDI's 32-bpp BitBlt can leave the alpha byte at zero.
+#[cfg(any(windows, test))]
+fn opaque_window_image(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> Result<image::RgbaImage, String> {
+    let mut image = image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| "Failed to create image from captured pixels".to_string())?;
+    bgra_to_opaque_rgba(&mut image);
+    Ok(image)
 }
 
 #[cfg(not(windows))]
@@ -659,29 +727,45 @@ pub fn bgra_to_opaque_rgba(pixels: &mut [u8]) {
     crate::simd::bgra_to_opaque_rgba(pixels);
 }
 
+/// Read a full monitor through the portable screenshots backend.
+pub(crate) fn screen_image(screen: &Screen) -> Result<screenshots::image::RgbaImage, String> {
+    screen
+        .capture()
+        .map_err(|e| format!("Failed to capture screen: {e}"))
+}
+
 /// List all available screens as human-readable strings (e.g. `"Screen 0: 1920x1080"`).
 pub fn list_screens() -> Vec<String> {
     list_screens_checked().unwrap_or_default()
+}
+
+/// Preserve enumeration errors consistently across all capture modes.
+pub(crate) fn all_screens() -> Result<Vec<Screen>, String> {
+    checked_screens(Screen::all())
+}
+
+fn checked_screens(
+    screens: Result<Vec<Screen>, impl std::fmt::Display>,
+) -> Result<Vec<Screen>, String> {
+    screens.map_err(|error| format!("Failed to get screens: {error}"))
 }
 
 /// List screens while preserving unsupported-backend and enumeration errors.
 pub fn list_screens_checked() -> Result<Vec<String>, String> {
     #[cfg(target_os = "linux")]
     crate::portal::ensure_x11_operation(crate::portal::current_backend(), "Screen listing")?;
-    Screen::all()
-        .map_err(|error| format!("Failed to get screens: {error}"))
-        .map(|screens| {
-            screens
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    format!(
-                        "Screen {}: {}x{}",
-                        i, s.display_info.width, s.display_info.height
-                    )
-                })
-                .collect()
-        })
+    all_screens().map(|screens| {
+        screens
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                format!(
+                    "Screen {}: {}x{}",
+                    i, s.display_info.width, s.display_info.height
+                )
+            })
+            .collect()
+    })
 }
 
 /// Convert screen enumeration results into an explicit benchmark screen count.
@@ -787,6 +871,26 @@ mod tests {
         let image = image::RgbaImage::new(256, 256);
         let error = save_image_optimized(&image, Path::new("/dev/full"), Format::Bmp).unwrap_err();
         assert!(error.starts_with("Failed to save screenshot: "), "{error}");
+    }
+
+    #[test]
+    fn screen_enumeration_distinguishes_empty_desktops_from_backend_errors() {
+        assert!(checked_screens(Ok::<_, &str>(Vec::new()))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            checked_screens(Err("display unavailable")).unwrap_err(),
+            "Failed to get screens: display unavailable"
+        );
+    }
+
+    #[test]
+    fn window_image_requires_complete_bgra_pixels_and_discards_gdi_alpha() {
+        let short = opaque_window_image(2, 1, vec![1, 2, 3, 0]).unwrap_err();
+        assert_eq!(short, "Failed to create image from captured pixels");
+        let image = opaque_window_image(2, 1, vec![1, 2, 3, 0, 4, 5, 6, 8]).unwrap();
+        assert_eq!(image.dimensions(), (2, 1));
+        assert_eq!(image.as_raw(), &[3, 2, 1, 255, 6, 5, 4, 255]);
     }
 
     #[test]
@@ -1088,8 +1192,8 @@ mod tests {
         let dir = get_screenshots_dir();
         // The parent must be either the system pictures dir or "." (current dir)
         let parent = dir.parent().expect("screenshots dir should have a parent");
-        let expected = dirs::picture_dir().unwrap_or_else(|| PathBuf::from("."));
-        assert_eq!(parent, expected.as_path());
+        let pictures = dirs::picture_dir();
+        assert_eq!(parent, pictures.as_deref().unwrap_or(Path::new(".")));
     }
 
     #[test]
@@ -3514,24 +3618,90 @@ mod tests {
         let err = capture_screenshot(Some(temp_dir.join("never.png")), Format::Png, Some(999));
         assert!(err.is_err());
 
-        // Default screen (None) via capture_screenshot_in_dir when a display is capturable
-        if Screen::all()
-            .ok()
-            .and_then(|s| s.first().and_then(|first| first.capture().ok()))
-            .is_some()
-        {
-            let out_path = temp_dir.join("default_screen.png");
-            let saved =
-                capture_screenshot_in_dir(Some(out_path.clone()), Format::Png, None, &temp_dir)
-                    .unwrap();
-            assert_eq!(saved, out_path);
-            assert!(saved.exists());
-        }
-
         // Active window wrappers (may succeed or return error depending on foreground window)
         let _ = capture_active_window(Some(temp_dir.join("active.png")), Format::Png);
 
+        // Windows exercises the native capture directly. Other platforms may
+        // run headless, in which case there is no display to capture.
+        #[cfg(not(windows))]
+        if Screen::all()
+            .ok()
+            .and_then(|s| s.first().and_then(|first| first.capture().ok()))
+            .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return;
+        }
+
+        let out_path = temp_dir.join("default_screen.png");
+        let saved = capture_screenshot_in_dir(Some(out_path.clone()), Format::Png, None, &temp_dir)
+            .unwrap();
+        assert_eq!(saved, out_path);
+        let (width, height) = image::image_dimensions(&saved).unwrap();
+        assert!(width > 0 && height > 0);
+
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_bitmap_stops_at_failures_and_restores_selection_on_success() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, GetCurrentObject, GetDC, PatBlt,
+            SelectObject, OBJ_BITMAP, WHITENESS,
+        };
+
+        fn step<T: Default>(index: usize, failure: usize, acquire: impl FnOnce() -> T) -> T {
+            assert!(index <= failure, "attempted acquisition after a failure");
+            if index == failure {
+                T::default()
+            } else {
+                acquire()
+            }
+        }
+
+        for (failure, expected) in [
+            Some("Failed to acquire screen DC"),
+            Some("Failed to create compatible DC"),
+            Some("Failed to create compatible bitmap"),
+            Some("Failed to select bitmap into DC"),
+            Some("BitBlt failed"),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // SAFETY: Each successful step transfers a real, owned handle. Failures
+            // return the API sentinel without exhausting the system's GDI quota.
+            unsafe {
+                let mut previous = HGDIOBJ::default();
+                let result = WindowBitmap::capture(
+                    step(0, failure, || GetDC(None)),
+                    |screen| step(1, failure, || CreateCompatibleDC(Some(screen))),
+                    |screen| step(2, failure, || CreateCompatibleBitmap(screen, 1, 1)),
+                    |dc, bmp| {
+                        previous = step(3, failure, || SelectObject(dc, bmp.into()));
+                        previous
+                    },
+                    |memory, _| {
+                        assert!(failure >= 4);
+                        if failure == 4 {
+                            Err(windows::core::Error::from_hresult(E_FAIL))
+                        } else {
+                            PatBlt(memory, 0, 0, 1, 1, WHITENESS).ok()
+                        }
+                    },
+                );
+                if let Some(expected) = expected {
+                    let error = result.err().expect("capture must fail");
+                    assert!(error.starts_with(expected), "{error}");
+                } else {
+                    let frame = result.unwrap();
+                    assert_eq!(GetCurrentObject(frame.memory, OBJ_BITMAP), previous);
+                }
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -3566,14 +3736,11 @@ mod tests {
                 None,
                 None,
                 None,
-            );
-            if let Ok(zero_hwnd) = zero_hwnd {
-                assert_eq!(
-                    capture_window_hwnd(zero_hwnd).unwrap_err(),
-                    "Window has zero or negative size"
-                );
-                let _ = DestroyWindow(zero_hwnd);
-            }
+            )
+            .expect("Failed to create the zero-sized capture test window");
+            let rejected = capture_window_hwnd(zero_hwnd);
+            DestroyWindow(zero_hwnd).unwrap();
+            assert_eq!(rejected.unwrap_err(), "Window has zero or negative size");
 
             let valid_hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -3590,6 +3757,10 @@ mod tests {
                 None,
             )
             .expect("Failed to create the capture test window");
+            assert_eq!(
+                capture_window_with_dc(valid_hwnd, HDC::default).unwrap_err(),
+                "Failed to acquire screen DC"
+            );
             let img = capture_window_hwnd(valid_hwnd).unwrap();
             assert_eq!((img.width(), img.height()), (32, 24));
             let _ = DestroyWindow(valid_hwnd);
@@ -3975,46 +4146,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn write_image_optimized_to_propagates_write_errors_for_all_formats() {
-        struct FailingWriter;
-        impl std::io::Write for FailingWriter {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(
+    enum FailingWriter {
+        BrokenPipe,
+        DiskFullOnFlush,
+    }
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            match self {
+                Self::BrokenPipe => Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "pipe broken",
-                ))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
+                )),
+                Self::DiskFullOnFlush => Ok(bytes.len()),
             }
         }
 
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+    }
+
+    #[test]
+    fn write_image_optimized_to_propagates_write_errors_for_all_formats() {
         // Large enough (> 8 KiB) to exceed BufWriter capacity during encode and on flush.
         let image = patterned_image(128, 128);
         for format in [Format::Png, Format::Jpg, Format::Bmp] {
-            let err = write_image_optimized_to(&image, FailingWriter, format).unwrap_err();
+            let err =
+                write_image_optimized_to(&image, FailingWriter::BrokenPipe, format).unwrap_err();
             assert!(err.starts_with("Failed to save screenshot:"), "{err}");
+            assert!(err.contains("pipe broken"), "{err}");
         }
     }
 
     #[test]
     fn write_image_optimized_to_propagates_flush_errors() {
-        struct FlushFailingWriter(Vec<u8>);
-        impl std::io::Write for FlushFailingWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::other("disk full"))
-            }
-        }
-
         let image = patterned_image(2, 2);
-        let err = write_image_optimized_to(&image, FlushFailingWriter(Vec::new()), Format::Png)
-            .unwrap_err();
-        assert_eq!(err, "Failed to save screenshot: disk full");
+        for format in [Format::Png, Format::Jpg, Format::Bmp] {
+            let err = write_image_optimized_to(&image, FailingWriter::DiskFullOnFlush, format)
+                .unwrap_err();
+            assert_eq!(err, "Failed to save screenshot: disk full");
+        }
     }
 
     #[test]
@@ -4061,6 +4233,15 @@ mod tests {
                 "GetDIBits failed to read window pixels"
             );
         }
+    }
+
+    #[test]
+    fn window_frame_must_fit_a_single_pixel_allocation() {
+        // Both dimensions fit GDI, but Vec<u8> cannot exceed isize::MAX bytes.
+        assert_eq!(
+            validate_window_capture_rect(0, 0, i32::MAX, i32::MAX).unwrap_err(),
+            "Window frame size overflow"
+        );
     }
 
     #[test]

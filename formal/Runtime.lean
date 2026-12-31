@@ -113,8 +113,8 @@ theorem rgbOutputBytes (avx2 ssse3 : Bool) (bytes : Nat) :
   omega
 
 /-! ## GDI capture setup (src/gdi.rs)
-The caller supplies distinct, owned monitor and memory device contexts.
-The cleanup list records DeleteDC attempts in order, even if a call fails. -/
+Preparation starts with an owned monitor device context. The cleanup list
+records release attempts in order, even if a native cleanup call fails. -/
 inductive Handle where
   | monitor | memory | bitmap
   deriving DecidableEq, Repr
@@ -127,6 +127,26 @@ theorem contextsAccountedFor (ok : Bool) :
     (owned ++ released).Nodup ∧ .monitor ∈ owned ++ released ∧
       .memory ∈ owned ++ released ∧ (.bitmap ∈ owned ↔ ok = true) := by
   cases ok <;> decide
+
+/-- The first failed operation stops setup. The return value separates
+resources transferred to the caller from those released on failure. -/
+def prepareCapture (memory bitmap selected : Bool) : List Handle × List Handle :=
+  if !memory then ([], [.monitor])
+  else if bitmap && !selected then ([], [.bitmap, .memory, .monitor])
+  else allocateBitmap bitmap
+
+theorem captureOwnership (memory bitmap selected : Bool) :
+    let (owned, released) := prepareCapture memory bitmap selected
+    (owned ++ released).Nodup ∧ .monitor ∈ owned ++ released ∧
+      (.memory ∈ owned ++ released ↔ memory = true) ∧
+      (.bitmap ∈ owned ++ released ↔ memory && bitmap) ∧
+      (owned ≠ [] ↔ memory && bitmap && selected) := by
+  cases memory <;> cases bitmap <;> cases selected <;> decide
+
+example : prepareCapture false true true = ([], [.monitor]) := by decide
+example : prepareCapture true false true = ([], [.memory, .monitor]) := by decide
+example : prepareCapture true true false = ([], [.bitmap, .memory, .monitor]) := by decide
+example : prepareCapture true true true = ([.monitor, .memory, .bitmap], []) := by decide
 
 /-! ## Tray clipboard ownership (src/clipboard.rs)
 Handles are opaque IDs. Acquisition and image publication outcomes are

@@ -585,7 +585,7 @@ fn record_loop(
 ) -> Result<PathBuf, String> {
     use std::fs;
     if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create recording dir: {}", e))?;
+        fs::create_dir_all(parent).map_err(recording_error("Failed to create recording dir"))?;
     }
     // SAFETY: `wmf_record` calls COM and Media Foundation APIs that require
     // the current thread to have COM initialised (done inside `wmf_record`
@@ -603,6 +603,12 @@ fn record_loop(
     _stop_rx: mpsc::Receiver<()>,
 ) -> Result<PathBuf, String> {
     Err("Recording is only supported on Windows".to_string())
+}
+
+/// Preserve the system's error details while identifying the recording operation.
+#[cfg(windows)]
+fn recording_error<E: std::fmt::Display>(operation: &'static str) -> impl FnOnce(E) -> String {
+    move |error| format!("{operation}: {error}")
 }
 
 /// Persistent Win32 GDI region capturer that reuses a single monitor DC,
@@ -627,36 +633,16 @@ struct GdiRegionCapturer {
 impl GdiRegionCapturer {
     #[cfg_attr(coverage_nightly, coverage(off))]
     unsafe fn new(raw_hmonitor: isize, region: Region) -> Result<Self, String> {
-        use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleDC, DeleteDC, DeleteObject, PatBlt, SelectObject, BLACKNESS,
-        };
+        use windows::Win32::Graphics::Gdi::{PatBlt, BLACKNESS};
 
         let monitor_info = crate::gdi::monitor_info(raw_hmonitor)?;
 
         let hdc_monitor = crate::gdi::monitor_dc(&monitor_info)?;
 
-        let hdc_mem = CreateCompatibleDC(Some(hdc_monitor));
-        if hdc_mem.is_invalid() {
-            let _ = DeleteDC(hdc_monitor);
-            return Err("CreateCompatibleDC failed".to_string());
-        }
-
         let bitmap_w = encoded_dimension(region.physical_width);
         let bitmap_h = encoded_dimension(region.physical_height);
-        let hbm = crate::gdi::capture_bitmap_or_cleanup(
-            hdc_monitor,
-            hdc_mem,
-            bitmap_w as i32,
-            bitmap_h as i32,
-        )?;
-
-        let old_obj = SelectObject(hdc_mem, hbm.into());
-        if old_obj.is_invalid() {
-            let _ = DeleteObject(hbm.into());
-            let _ = DeleteDC(hdc_mem);
-            let _ = DeleteDC(hdc_monitor);
-            return Err("SelectObject failed".to_string());
-        }
+        let (hdc_mem, hbm, old_obj) =
+            crate::gdi::prepare_capture(hdc_monitor, bitmap_w as i32, bitmap_h as i32)?;
         if bitmap_w != region.physical_width || bitmap_h != region.physical_height {
             let _ = PatBlt(hdc_mem, 0, 0, bitmap_w as i32, bitmap_h as i32, BLACKNESS);
         }
@@ -685,6 +671,18 @@ impl GdiRegionCapturer {
         dst_h: u32,
         scratch_bgra: &mut Vec<u8>,
     ) -> Result<(), String> {
+        self.capture_from(self.hdc_monitor, out, dst_w, dst_h, scratch_bgra)
+    }
+
+    /// The source DC must be valid and compatible with the capture bitmap.
+    unsafe fn capture_from(
+        &self,
+        source: windows::Win32::Graphics::Gdi::HDC,
+        out: &mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+        scratch_bgra: &mut Vec<u8>,
+    ) -> Result<(), String> {
         use windows::Win32::Graphics::Gdi::{
             BitBlt, GetDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
         };
@@ -702,12 +700,12 @@ impl GdiRegionCapturer {
             0,
             self.capture_w as i32,
             self.capture_h as i32,
-            Some(self.hdc_monitor),
+            Some(source),
             self.src_x,
             self.src_y,
             SRCCOPY,
         )
-        .map_err(|e| format!("BitBlt failed: {e}"))?;
+        .map_err(recording_error("BitBlt failed"))?;
 
         if self.bitmap_w == dst_w && self.bitmap_h == dst_h {
             let mut bmi = BITMAPINFO {
@@ -731,10 +729,7 @@ impl GdiRegionCapturer {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            if scan_lines != dst_h as i32 {
-                return Err("GetDIBits failed".to_string());
-            }
-            return Ok(());
+            return crate::gdi::check_scanlines(scan_lines, dst_h as i32);
         }
 
         let needed = (self.bitmap_w as usize) * (self.bitmap_h as usize) * 4;
@@ -762,9 +757,7 @@ impl GdiRegionCapturer {
             &mut bmi,
             DIB_RGB_COLORS,
         );
-        if scan_lines != self.bitmap_h as i32 {
-            return Err("GetDIBits failed".to_string());
-        }
+        crate::gdi::check_scanlines(scan_lines, self.bitmap_h as i32)?;
         bgra_top_down_region_to_bottom_up_into(
             &scratch_bgra[..needed],
             self.bitmap_w,
@@ -816,7 +809,7 @@ impl CoGuard {
 
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
-            .map_err(|e| format!("CoInitializeEx failed: {e}"))?;
+            .map_err(recording_error("CoInitializeEx failed"))?;
         Ok(Self)
     }
 }
@@ -845,7 +838,7 @@ impl MfGuard {
     unsafe fn startup() -> Result<Self, String> {
         use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION};
 
-        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))?;
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(recording_error("MFStartup failed"))?;
         Ok(Self)
     }
 }
@@ -872,17 +865,19 @@ unsafe fn create_sink_writer_attributes(
     };
 
     let mut attrs: Option<IMFAttributes> = None;
-    MFCreateAttributes(&mut attrs, 2).map_err(|e| format!("MFCreateAttributes: {e}"))?;
-    let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
+    MFCreateAttributes(&mut attrs, 2).map_err(recording_error("MFCreateAttributes"))?;
+    let attrs = attrs.ok_or("MFCreateAttributes returned None")?;
     attrs
         .SetUINT32(
             &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
             u32::from(enable_hw_transforms),
         )
-        .map_err(|e| format!("SetUINT32 MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS: {e}"))?;
+        .map_err(recording_error(
+            "SetUINT32 MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS",
+        ))?;
     attrs
         .SetUINT32(&MF_LOW_LATENCY, u32::from(low_latency))
-        .map_err(|e| format!("SetUINT32 MF_LOW_LATENCY: {e}"))?;
+        .map_err(recording_error("SetUINT32 MF_LOW_LATENCY"))?;
     Ok(attrs)
 }
 
@@ -898,66 +893,66 @@ unsafe fn create_sink_writer_with_attrs(
     use windows::Win32::Media::MediaFoundation::*;
 
     let sink_writer: IMFSinkWriter = MFCreateSinkWriterFromURL(pcwstr, None, attrs)
-        .map_err(|e| format!("MFCreateSinkWriterFromURL failed: {e}"))?;
+        .map_err(recording_error("MFCreateSinkWriterFromURL failed"))?;
 
     // Output type: H264
     let out_video: IMFMediaType =
-        MFCreateMediaType().map_err(|e| format!("MFCreateMediaType: {e}"))?;
+        MFCreateMediaType().map_err(recording_error("MFCreateMediaType"))?;
     out_video
         .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-        .map_err(|e| format!("out SetGUID major: {e}"))?;
+        .map_err(recording_error("out SetGUID major"))?;
     out_video
         .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-        .map_err(|e| format!("out SetGUID H264: {e}"))?;
+        .map_err(recording_error("out SetGUID H264"))?;
     out_video
         .SetUINT32(&MF_MT_AVG_BITRATE, 1_500_000)
-        .map_err(|e| format!("out SetUINT32 bitrate: {e}"))?;
+        .map_err(recording_error("out SetUINT32 bitrate"))?;
     out_video
         .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
-        .map_err(|e| format!("out SetUINT64 frame size: {e}"))?;
+        .map_err(recording_error("out SetUINT64 frame size"))?;
     out_video
         .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
-        .map_err(|e| format!("out SetUINT64 frame rate: {e}"))?;
+        .map_err(recording_error("out SetUINT64 frame rate"))?;
     out_video
         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-        .map_err(|e| format!("out SetUINT32 interlace: {e}"))?;
+        .map_err(recording_error("out SetUINT32 interlace"))?;
     out_video
         .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
-        .map_err(|e| format!("out SetUINT64 aspect ratio: {e}"))?;
+        .map_err(recording_error("out SetUINT64 aspect ratio"))?;
 
     let video_idx = sink_writer
         .AddStream(&out_video)
-        .map_err(|e| format!("AddStream: {e}"))?;
+        .map_err(recording_error("AddStream"))?;
 
     // Input type: RGB32 (BGRA bottom-up)
     let in_video: IMFMediaType =
-        MFCreateMediaType().map_err(|e| format!("MFCreateMediaType in: {e}"))?;
+        MFCreateMediaType().map_err(recording_error("MFCreateMediaType in"))?;
     in_video
         .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-        .map_err(|e| format!("in SetGUID major: {e}"))?;
+        .map_err(recording_error("in SetGUID major"))?;
     in_video
         .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-        .map_err(|e| format!("in SetGUID RGB32: {e}"))?;
+        .map_err(recording_error("in SetGUID RGB32"))?;
     in_video
         .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
-        .map_err(|e| format!("in SetUINT64 frame size: {e}"))?;
+        .map_err(recording_error("in SetUINT64 frame size"))?;
     in_video
         .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
-        .map_err(|e| format!("in SetUINT64 frame rate: {e}"))?;
+        .map_err(recording_error("in SetUINT64 frame rate"))?;
     in_video
         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-        .map_err(|e| format!("in SetUINT32 interlace: {e}"))?;
+        .map_err(recording_error("in SetUINT32 interlace"))?;
     in_video
         .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
-        .map_err(|e| format!("in SetUINT64 aspect ratio: {e}"))?;
+        .map_err(recording_error("in SetUINT64 aspect ratio"))?;
 
     sink_writer
         .SetInputMediaType(video_idx, &in_video, None)
-        .map_err(|e| format!("SetInputMediaType: {e}"))?;
+        .map_err(recording_error("SetInputMediaType"))?;
 
     sink_writer
         .BeginWriting()
-        .map_err(|e| format!("BeginWriting: {e}"))?;
+        .map_err(recording_error("BeginWriting"))?;
 
     Ok((sink_writer, video_idx))
 }
@@ -970,15 +965,26 @@ unsafe fn create_configured_sink_writer(
     height: u32,
     fps: u32,
 ) -> Result<(windows::Win32::Media::MediaFoundation::IMFSinkWriter, u32), String> {
-    for (enable_hw, low_latency) in [(true, true), (false, true)] {
-        if let Ok(attrs) = create_sink_writer_attributes(enable_hw, low_latency) {
-            if let Ok(res) = create_sink_writer_with_attrs(pcwstr, Some(&attrs), width, height, fps)
-            {
-                return Ok(res);
+    choose_sink_writer(
+        |hardware| create_sink_writer_attributes(hardware, true),
+        |attrs| create_sink_writer_with_attrs(pcwstr, attrs, width, height, fps),
+    )
+}
+
+/// Prefer hardware transforms, then software, then Media Foundation defaults.
+#[cfg(windows)]
+fn choose_sink_writer<A, T>(
+    mut attributes: impl FnMut(bool) -> Result<A, String>,
+    mut open: impl FnMut(Option<&A>) -> Result<T, String>,
+) -> Result<T, String> {
+    for hardware in [true, false] {
+        if let Ok(attrs) = attributes(hardware) {
+            if let Ok(writer) = open(Some(&attrs)) {
+                return Ok(writer);
             }
         }
     }
-    create_sink_writer_with_attrs(pcwstr, None, width, height, fps)
+    open(None)
 }
 
 /// The selected region is already in monitor-local physical pixels. The
@@ -995,7 +1001,49 @@ fn capture_recording_area(
             region.physical_width,
             region.physical_height,
         )
-        .map_err(|e| format!("Failed to capture area: {e}"))
+        .map_err(recording_error("Failed to capture area"))
+}
+
+#[cfg(windows)]
+fn capture_recording_frame(
+    gdi: Option<&GdiRegionCapturer>,
+    screen: &screenshots::Screen,
+    region: Region,
+    dst: &mut [u8],
+    (width, height): (u32, u32),
+    scratch: &mut Vec<u8>,
+) -> Result<(), String> {
+    if let Some(capturer) = gdi {
+        // SAFETY: The capturer owns the monitor and memory DCs during the copy.
+        unsafe { capturer.capture_into(dst, width, height, scratch) }
+    } else {
+        capture_fallback_into(
+            || capture_recording_area(screen, region),
+            dst,
+            width,
+            height,
+        )
+    }
+}
+
+/// Convert a successful fallback capture to the encoder's bottom-up BGRA layout.
+#[cfg(any(windows, test))]
+fn capture_fallback_into(
+    capture: impl FnOnce() -> Result<screenshots::image::RgbaImage, String>,
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let image = capture()?;
+    rgba_region_to_bgra_bottom_up_into(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        dst,
+        width,
+        height,
+    );
+    Ok(())
 }
 
 /// RAII guard raising Windows multimedia timer resolution to `period_ms`
@@ -1037,6 +1085,15 @@ unsafe fn com_ref_count<T: windows::core::Interface>(obj: &T) -> u32 {
 #[cfg(windows)]
 const MAX_POOLED_SAMPLES: usize = 8;
 
+/// Frames must fit both a Media Foundation DWORD and a Rust byte slice.
+#[cfg(windows)]
+fn media_buffer_len(bytes: usize) -> Result<u32, String> {
+    u32::try_from(bytes)
+        .ok()
+        .filter(|_| bytes <= isize::MAX as usize)
+        .ok_or_else(|| "Recording frame size exceeds Media Foundation buffer limits".to_string())
+}
+
 /// Reuses `IMFSample` + `IMFMediaBuffer` allocations across recording frames
 /// once Media Foundation releases its external references to earlier samples.
 #[cfg(windows)]
@@ -1076,21 +1133,125 @@ impl SamplePool {
             }
         }
 
-        let buffer = MFCreateMemoryBuffer(self.frame_bytes as u32)
-            .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
-        let sample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
+        let buffer = MFCreateMemoryBuffer(media_buffer_len(self.frame_bytes)?)
+            .map_err(recording_error("MFCreateMemoryBuffer"))?;
+        let sample = MFCreateSample().map_err(recording_error("MFCreateSample"))?;
         sample
             .AddBuffer(&buffer)
-            .map_err(|e| format!("AddBuffer: {e}"))?;
+            .map_err(recording_error("AddBuffer"))?;
         if self.samples.len() < MAX_POOLED_SAMPLES {
             self.samples.push(sample.clone());
         }
         Ok((sample, buffer))
     }
+
+    /// Return the capture slot before encoding, even when sample preparation fails.
+    unsafe fn prepare_frame(
+        &mut self,
+        pixels: Vec<u8>,
+        recycle: &mpsc::SyncSender<Vec<u8>>,
+    ) -> Result<windows::Win32::Media::MediaFoundation::IMFSample, String> {
+        let prepared = self.acquire().and_then(|(sample, buffer)| {
+            fill_locked_media_buffer_with(&buffer, self.frame_bytes, |dst| {
+                dst.copy_from_slice(&pixels);
+                Ok(())
+            })?;
+            Ok(sample)
+        });
+        let _ = recycle.try_send(pixels);
+        prepared
+    }
+
+    /// Drain all queued frames, allowing the writer to recover after a dropped frame.
+    unsafe fn encode_frames(
+        &mut self,
+        frames: mpsc::Receiver<(Vec<u8>, i64, i64)>,
+        recycle: &mpsc::SyncSender<Vec<u8>>,
+        mut submit: impl FnMut(
+            &windows::Win32::Media::MediaFoundation::IMFSample,
+            i64,
+            i64,
+        ) -> Result<(), String>,
+    ) {
+        for (frame_index, (buf, time, duration)) in frames.into_iter().enumerate() {
+            let result = self
+                .prepare_frame(buf, recycle)
+                .and_then(|sample| submit(&sample, time, duration));
+            if let Err(e) = result {
+                log::warn!("Failed to write recording frame {frame_index}: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_encoder(ready: &mpsc::Receiver<Result<(), String>>) -> Result<(), String> {
+    ready
+        .recv()
+        .map_err(|_| "Recording encoder thread terminated before ready".to_string())?
+}
+
+#[cfg(windows)]
+fn join_encoder(handle: thread::JoinHandle<Result<(), String>>) -> Result<(), String> {
+    handle
+        .join()
+        .map_err(|_| "Recording encoder thread panicked".to_string())?
 }
 
 #[cfg(windows)]
 const FRAME_RING_SLOTS: usize = 3;
+
+/// Skip a busy slot or recycle a failed capture. Stop when the encoder disconnects.
+#[cfg(windows)]
+fn queue_capture(
+    free_rx: &mpsc::Receiver<Vec<u8>>,
+    free_tx: &mpsc::SyncSender<Vec<u8>>,
+    filled_tx: &mpsc::SyncSender<(Vec<u8>, i64, i64)>,
+    timestamp_hns: i64,
+    duration_hns: i64,
+    capture: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> bool {
+    // The free queue remains connected while we hold its sender.
+    let Ok(mut buf) = free_rx.try_recv() else {
+        return true;
+    };
+    if let Err(e) = capture(&mut buf) {
+        log::warn!("Failed to capture frame at {timestamp_hns}: {e}");
+        let _ = free_tx.send(buf);
+        return true;
+    }
+    filled_tx.send((buf, timestamp_hns, duration_hns)).is_ok()
+}
+
+#[cfg(windows)]
+fn capture_frames(
+    fps: u32,
+    stop_rx: &mpsc::Receiver<()>,
+    free_rx: mpsc::Receiver<Vec<u8>>,
+    free_tx: mpsc::SyncSender<Vec<u8>>,
+    filled_tx: mpsc::SyncSender<(Vec<u8>, i64, i64)>,
+    mut capture: impl FnMut(&mut [u8]) -> Result<(), String>,
+) {
+    let mut pacer = FramePacer::new(fps, Instant::now());
+    loop {
+        let (timestamp_hns, duration_hns, next_deadline) = pacer.next_frame(Instant::now());
+        if !queue_capture(
+            &free_rx,
+            &free_tx,
+            &filled_tx,
+            timestamp_hns,
+            duration_hns,
+            &mut capture,
+        ) {
+            break;
+        }
+        let wait = next_deadline.saturating_duration_since(Instant::now());
+        match stop_rx.recv_timeout(wait) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
 
 /// Perform the actual Media Foundation recording with pipelined capture and encode threads.
 ///
@@ -1108,11 +1269,10 @@ unsafe fn wmf_record(
     fps: u32,
     stop_rx: mpsc::Receiver<()>,
 ) -> Result<PathBuf, String> {
-    use screenshots::Screen;
     use windows::core::PCWSTR;
 
     // Find the screen by its origin before creating the output MP4 file.
-    let screens = Screen::all().map_err(|e| format!("Failed to get screens: {e}"))?;
+    let screens = crate::capture::all_screens()?;
     let screen = screens
         .into_iter()
         .find(|s| s.display_info.x == screen_x && s.display_info.y == screen_y)
@@ -1127,7 +1287,10 @@ unsafe fn wmf_record(
     // Ensure even dimensions and >= MIN_H264_DIMENSION (H.264 MFT requirement).
     let width = encoded_dimension(region.physical_width);
     let height = encoded_dimension(region.physical_height);
-    let frame_bytes = (width as usize) * (height as usize) * 4;
+    let frame_bytes = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    media_buffer_len(frame_bytes)?;
 
     let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(FRAME_RING_SLOTS);
     let (filled_tx, filled_rx) = mpsc::sync_channel::<(Vec<u8>, i64, i64)>(FRAME_RING_SLOTS);
@@ -1142,84 +1305,35 @@ unsafe fn wmf_record(
     let encoder_handle = thread::Builder::new()
         .name("wmf-encoder".into())
         .spawn(move || -> Result<(), String> {
-            let _co = match CoGuard::init() {
-                Ok(co) => co,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e.clone()));
-                    return Err(e);
-                }
+            let report_failure = |e: &String| {
+                let _ = ready_tx.send(Err(e.clone()));
             };
-            let _mf = match MfGuard::startup() {
-                Ok(mf) => mf,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e.clone()));
-                    return Err(e);
-                }
-            };
+            let _co = CoGuard::init().inspect_err(report_failure)?;
+            let _mf = MfGuard::startup().inspect_err(report_failure)?;
 
             // Release all Media Foundation COM objects before `_mf`/`_co` drop.
             let pcwstr = PCWSTR(path_wide.as_ptr());
             let (sink_writer, video_idx) =
-                match create_configured_sink_writer(pcwstr, width, height, fps) {
-                    Ok(writer) => writer,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.clone()));
-                        return Err(e);
-                    }
-                };
+                create_configured_sink_writer(pcwstr, width, height, fps)
+                    .inspect_err(report_failure)?;
             let _ = ready_tx.send(Ok(()));
 
             let mut pool = SamplePool::new(frame_bytes);
-            let mut frame_index = 0i64;
-            while let Ok((buf, timestamp_hns, duration_hns)) = filled_rx.recv() {
-                let write_res = match pool.acquire() {
-                    Ok((sample, buffer)) => {
-                        let fill_res = fill_locked_media_buffer_with(&buffer, frame_bytes, |dst| {
-                            dst.copy_from_slice(&buf);
-                            Ok(())
-                        });
-                        // Recycle buffer immediately so the capture thread does not wait on encode.
-                        let _ = encoder_free_tx.try_send(buf);
-                        fill_res.and_then(|()| {
-                            submit_prepared_sample(
-                                &sink_writer,
-                                video_idx,
-                                &sample,
-                                timestamp_hns,
-                                duration_hns,
-                            )
-                        })
-                    }
-                    Err(e) => {
-                        let _ = encoder_free_tx.try_send(buf);
-                        Err(e)
-                    }
-                };
-                if let Err(e) = write_res {
-                    log::warn!("Failed to write recording frame {frame_index}: {e}");
-                }
-                frame_index += 1;
-            }
+            pool.encode_frames(filled_rx, &encoder_free_tx, |sample, time, duration| {
+                submit_prepared_sample(&sink_writer, video_idx, sample, time, duration)
+            });
 
             sink_writer
                 .Finalize()
-                .map_err(|e| format!("Finalize: {e}"))?;
+                .map_err(recording_error("Finalize"))?;
             Ok(())
         })
-        .map_err(|e| format!("Failed to start recording encoder thread: {e}"))?;
+        .map_err(recording_error("Failed to start recording encoder thread"))?;
 
-    match ready_rx.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            drop(filled_tx);
-            let _ = encoder_handle.join();
-            return Err(e);
-        }
-        Err(_) => {
-            drop(filled_tx);
-            let _ = encoder_handle.join();
-            return Err("Recording encoder thread terminated before ready".to_string());
-        }
+    if let Err(e) = wait_for_encoder(&ready_rx) {
+        drop(filled_tx);
+        let _ = join_encoder(encoder_handle);
+        return Err(e);
     }
 
     use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod, TIMERR_NOERROR};
@@ -1233,57 +1347,18 @@ unsafe fn wmf_record(
     let gdi_capturer =
         GdiRegionCapturer::new(screen.display_info.raw_handle.0 as isize, region).ok();
     let mut scratch_bgra = Vec::new();
-    let mut pacer = FramePacer::new(fps, Instant::now());
-
-    loop {
-        let (timestamp_hns, duration_hns, next_deadline) = pacer.next_frame(Instant::now());
-        match free_rx.try_recv() {
-            Ok(mut buf) => {
-                let capture_res = if let Some(ref capturer) = gdi_capturer {
-                    capturer.capture_into(&mut buf, width, height, &mut scratch_bgra)
-                } else {
-                    capture_recording_area(&screen, region).map(|captured| {
-                        rgba_region_to_bgra_bottom_up_into(
-                            captured.as_raw(),
-                            captured.width(),
-                            captured.height(),
-                            &mut buf,
-                            width,
-                            height,
-                        );
-                    })
-                };
-                match capture_res {
-                    Ok(()) => {
-                        if filled_tx.send((buf, timestamp_hns, duration_hns)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to capture frame at {timestamp_hns}: {e}");
-                        let _ = free_tx.send(buf);
-                    }
-                }
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => break,
-        }
-
-        let wait = next_deadline.saturating_duration_since(Instant::now());
-        match stop_rx.recv_timeout(wait) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-    }
-
-    drop(filled_tx);
-    drop(free_tx);
-    drop(free_rx);
-    match encoder_handle.join() {
-        Ok(Ok(())) => Ok(output_path.to_owned()),
-        Ok(Err(e)) => Err(e),
-        Err(_) => Err("Recording encoder thread panicked".to_string()),
-    }
+    capture_frames(fps, &stop_rx, free_rx, free_tx, filled_tx, |buf| {
+        capture_recording_frame(
+            gdi_capturer.as_ref(),
+            &screen,
+            region,
+            buf,
+            (width, height),
+            &mut scratch_bgra,
+        )
+    });
+    join_encoder(encoder_handle)?;
+    Ok(output_path.to_owned())
 }
 
 /// Pack two u32 values into a single u64 (hi in upper 32 bits, lo in lower 32).
@@ -1316,18 +1391,24 @@ unsafe fn fill_locked_media_buffer_with<F>(
 where
     F: FnOnce(&mut [u8]) -> Result<(), String>,
 {
+    let length = media_buffer_len(frame_bytes)?;
     let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut capacity = 0;
     buffer
-        .Lock(&mut ptr, None, None)
-        .map_err(|e| format!("Lock: {e}"))?;
-    let dst = std::slice::from_raw_parts_mut(ptr, frame_bytes);
-    let fill_res = fill_frame(dst);
-    let unlock_res = buffer.Unlock().map_err(|e| format!("Unlock: {e}"));
+        .Lock(&mut ptr, Some(&mut capacity), None)
+        .map_err(recording_error("Lock"))?;
+    let fill_res = if ptr.is_null() || length > capacity {
+        Err("Media buffer cannot hold the recording frame".to_string())
+    } else {
+        // SAFETY: Lock provided at least `length` bytes until Unlock below.
+        fill_frame(std::slice::from_raw_parts_mut(ptr, frame_bytes))
+    };
+    let unlock_res = buffer.Unlock().map_err(recording_error("Unlock"));
     fill_res?;
     unlock_res?;
     buffer
-        .SetCurrentLength(frame_bytes as u32)
-        .map_err(|e| format!("SetCurrentLength: {e}"))?;
+        .SetCurrentLength(length)
+        .map_err(recording_error("SetCurrentLength"))?;
     Ok(())
 }
 
@@ -1342,13 +1423,13 @@ unsafe fn submit_prepared_sample(
 ) -> Result<(), String> {
     sample
         .SetSampleTime(timestamp_hns)
-        .map_err(|e| format!("SetSampleTime: {e}"))?;
+        .map_err(recording_error("SetSampleTime"))?;
     sample
         .SetSampleDuration(duration_hns)
-        .map_err(|e| format!("SetSampleDuration: {e}"))?;
+        .map_err(recording_error("SetSampleDuration"))?;
     sink_writer
         .WriteSample(stream_index, sample)
-        .map_err(|e| format!("WriteSample: {e}"))?;
+        .map_err(recording_error("WriteSample"))?;
     Ok(())
 }
 
@@ -1374,15 +1455,15 @@ where
 {
     use windows::Win32::Media::MediaFoundation::*;
 
-    let buffer = MFCreateMemoryBuffer(frame_bytes as u32)
-        .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+    let buffer = MFCreateMemoryBuffer(media_buffer_len(frame_bytes)?)
+        .map_err(recording_error("MFCreateMemoryBuffer"))?;
 
     fill_locked_media_buffer_with(&buffer, frame_bytes, fill_frame)?;
 
-    let sample: IMFSample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
+    let sample: IMFSample = MFCreateSample().map_err(recording_error("MFCreateSample"))?;
     sample
         .AddBuffer(&buffer)
-        .map_err(|e| format!("AddBuffer: {e}"))?;
+        .map_err(recording_error("AddBuffer"))?;
     submit_prepared_sample(
         sink_writer,
         stream_index,
@@ -1710,11 +1791,48 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn recording_fallback_reports_lost_monitor_without_publishing_a_frame() {
+        let mut screen = screenshots::Screen::all().unwrap().remove(0);
+        screen.display_info.raw_handle = Default::default();
+        let mut dst = [0xA5; 16];
+        let error = capture_recording_frame(
+            None,
+            &screen,
+            test_region(0, 0, 2, 2),
+            &mut dst,
+            (2, 2),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("Failed to capture area:"), "{error}");
+        assert_eq!(dst, [0xA5; 16]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn recording_fallback_does_not_apply_the_display_scale_twice() {
         let mut screen = screenshots::Screen::all().unwrap().remove(0);
         screen.display_info.scale_factor = 2.0;
         let pixels = capture_recording_area(&screen, test_region(2, 4, 16, 8)).unwrap();
         assert_eq!(pixels.dimensions(), (16, 8));
+    }
+
+    #[test]
+    fn recording_fallback_pads_and_flips_only_successful_captures() {
+        let mut frame = [99; 2 * 3 * 4];
+        let failed = || Err("monitor lost".to_owned());
+        assert_eq!(
+            capture_fallback_into(failed, &mut frame, 2, 3).unwrap_err(),
+            "monitor lost"
+        );
+        assert_eq!(frame, [99; 24]);
+
+        let image = screenshots::image::RgbaImage::from_raw(1, 2, vec![1, 2, 3, 255, 4, 5, 6, 255])
+            .unwrap();
+        capture_fallback_into(|| Ok(image), &mut frame, 2, 3).unwrap();
+        assert_eq!(&frame[..8], &[0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(&frame[8..16], &[6, 5, 4, 255, 0, 0, 0, 255]);
+        assert_eq!(&frame[16..], &[3, 2, 1, 255, 0, 0, 0, 255]);
     }
 
     #[test]
@@ -3994,6 +4112,18 @@ mod tests {
             let _mf = MfGuard::startup().unwrap();
             let buffer = MFCreateMemoryBuffer(16).unwrap();
 
+            let writes = std::cell::Cell::new(0);
+            let fill = |dst: &mut [u8]| {
+                writes.set(writes.get() + 1);
+                dst.fill(0xAB);
+                Ok(())
+            };
+            let too_large = buffer.GetMaxLength().unwrap() as usize + 1;
+            let err = fill_locked_media_buffer_with(&buffer, too_large, fill).unwrap_err();
+            assert!(err.contains("cannot hold"));
+            assert_eq!(writes.get(), 0);
+            assert_eq!(buffer.GetCurrentLength().unwrap(), 0);
+
             let err = fill_locked_media_buffer_with(&buffer, 16, |_dst| {
                 Err("simulated capture failure".to_string())
             })
@@ -4002,12 +4132,257 @@ mod tests {
             assert_eq!(buffer.GetCurrentLength().unwrap(), 0);
 
             // Buffer must have been unlocked so a subsequent fill succeeds
-            fill_locked_media_buffer_with(&buffer, 16, |dst| {
-                dst.fill(0xAB);
-                Ok(())
-            })
-            .unwrap();
+            fill_locked_media_buffer_with(&buffer, 16, fill).unwrap();
+            assert_eq!(writes.get(), 1);
             assert_eq!(buffer.GetCurrentLength().unwrap(), 16);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encoder_exit_before_and_after_readiness_are_distinct() {
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let early = thread::spawn(move || {
+            drop(ready_tx);
+            Ok(())
+        });
+        assert_eq!(
+            wait_for_encoder(&ready_rx).unwrap_err(),
+            "Recording encoder thread terminated before ready"
+        );
+        join_encoder(early).unwrap();
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let late = thread::spawn(move || {
+            ready_tx.send(Ok(())).unwrap();
+            panic!("simulated encoder panic");
+        });
+        wait_for_encoder(&ready_rx).unwrap();
+        assert_eq!(
+            join_encoder(late).unwrap_err(),
+            "Recording encoder thread panicked"
+        );
+
+        let failed = thread::spawn(|| Err("Finalize failed".to_owned()));
+        assert_eq!(join_encoder(failed).unwrap_err(), "Finalize failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encoder_recycles_failed_frames_and_submits_the_next_timestamp() {
+        let (filled_tx, filled_rx) = mpsc::sync_channel(2);
+        let (free_tx, free_rx) = mpsc::sync_channel(2);
+        filled_tx.send((vec![1; 4], 0, 11)).unwrap();
+        filled_tx.send((vec![2; 4], 11, 10)).unwrap();
+        drop(filled_tx);
+
+        let mut submitted = Vec::new();
+        // SAFETY: All native samples are dropped before the MF and COM guards.
+        unsafe {
+            let _co = CoGuard::init().unwrap();
+            let _mf = MfGuard::startup().unwrap();
+            SamplePool::new(4).encode_frames(filled_rx, &free_tx, |sample, time, duration| {
+                assert_eq!(sample.GetTotalLength().unwrap(), 4);
+                submitted.push((time, duration));
+                if time == 0 {
+                    return Err("writer temporarily busy".into());
+                }
+                Ok(())
+            });
+        }
+        assert_eq!(submitted, [(0, 11), (11, 10)]);
+        assert_eq!(free_rx.try_recv().unwrap(), vec![1; 4]);
+        assert_eq!(free_rx.try_recv().unwrap(), vec![2; 4]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_loop_delivers_the_final_frame_unless_the_encoder_disconnects() {
+        for disconnect_encoder in [false, true] {
+            let (free_tx, free_rx) = mpsc::sync_channel(FRAME_RING_SLOTS);
+            let (filled_tx, filled_rx) = mpsc::sync_channel(1);
+            let (stop_tx, stop_rx) = mpsc::channel();
+            for _ in 0..FRAME_RING_SLOTS {
+                free_tx.send(vec![0; 4]).unwrap();
+            }
+            let mut encoder = Some(filled_rx);
+            let mut captured = 0;
+            capture_frames(120, &stop_rx, free_rx, free_tx, filled_tx, |buf| {
+                captured += 1;
+                assert!(captured <= 2, "capture continued after stop");
+                buf.fill(captured);
+                if captured == 2 {
+                    let (first, _, _) = encoder.as_ref().unwrap().try_recv().unwrap();
+                    assert_eq!(first, [1; 4]);
+                    if disconnect_encoder {
+                        drop(encoder.take());
+                    }
+                    stop_tx.send(()).unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(captured, 2);
+            if let Some(encoder) = encoder {
+                assert_eq!(encoder.try_recv().unwrap().0, [2; 4]);
+                assert_eq!(stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            } else {
+                // A failed send terminates the loop before it waits for stop.
+                assert_eq!(stop_rx.try_recv(), Ok(()));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_skips_busy_slots_and_recycles_buffers_after_failure() {
+        let (free_tx, free_rx) = mpsc::sync_channel(1);
+        let (filled_tx, filled_rx) = mpsc::sync_channel(1);
+        let attempts = std::cell::Cell::new(0);
+        let capture = |buf: &mut [u8]| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                buf[0] = 7;
+                return Err("capture failed".into());
+            }
+            assert_eq!(buf[0], 7);
+            buf.copy_from_slice(&[1, 2, 3, 4]);
+            Ok(())
+        };
+        assert!(queue_capture(
+            &free_rx, &free_tx, &filled_tx, 0, 10, capture
+        ));
+        assert_eq!(attempts.get(), 0);
+
+        free_tx.send(vec![0; 4]).unwrap();
+        assert!(queue_capture(
+            &free_rx, &free_tx, &filled_tx, 10, 10, capture
+        ));
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(filled_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        assert!(queue_capture(
+            &free_rx, &free_tx, &filled_tx, 20, 11, capture
+        ));
+        assert_eq!(attempts.get(), 2);
+        let (pixels, time, duration) = filled_rx.try_recv().unwrap();
+        assert_eq!(
+            (pixels.as_slice(), time, duration),
+            (&[1, 2, 3, 4][..], 20, 11)
+        );
+        assert_eq!(free_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        drop(filled_rx);
+        free_tx.send(pixels).unwrap();
+        assert!(!queue_capture(
+            &free_rx,
+            &free_tx,
+            &filled_tx,
+            31,
+            10,
+            |_| Ok(())
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_validates_the_screen_before_opening_a_parentless_output() {
+        let (_, stop_rx) = mpsc::channel();
+        let err = record_loop(
+            PathBuf::new(),
+            999_999,
+            999_999,
+            test_region(0, 0, 64, 64),
+            30,
+            stop_rx,
+        )
+        .unwrap_err();
+        assert_eq!(err, "Screen at (999999,999999) not found");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_rejects_output_under_an_existing_file() {
+        let output = std::env::current_exe().unwrap().join("capture.mp4");
+        let (_, stop_rx) = mpsc::channel();
+        let err = record_loop(output, 0, 0, test_region(0, 0, 64, 64), 30, stop_rx).unwrap_err();
+        assert!(err.starts_with("Failed to create recording dir: "), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_reports_encoder_startup_failure_to_capture_thread() {
+        let output = std::env::current_exe().unwrap().join("capture.mp4");
+        let display = screenshots::Screen::all().unwrap().remove(0).display_info;
+        let (_, stop_rx) = mpsc::channel();
+        // SAFETY: The worker owns its COM and MF guards. The invalid output
+        // path forces writer initialization to fail before the first capture.
+        let err = unsafe {
+            wmf_record(
+                &output,
+                display.x,
+                display.y,
+                test_region(0, 0, 64, 64),
+                30,
+                stop_rx,
+            )
+        }
+        .unwrap_err();
+        assert!(
+            err.starts_with("MFCreateSinkWriterFromURL failed: "),
+            "{err}"
+        );
+        assert!(!output.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_reports_incompatible_com_apartment() {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+
+        // SAFETY: Use a dedicated thread and balance its successful initialization.
+        thread::spawn(|| unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let result = CoGuard::init();
+            CoUninitialize();
+            assert!(matches!(result, Err(e) if e.starts_with("CoInitializeEx failed: ")));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sink_writer_tries_software_before_defaults_when_hardware_is_unavailable() {
+        for software_supported in [true, false] {
+            let mut settings = Vec::new();
+            let mut attempts = Vec::new();
+            let selected = choose_sink_writer(
+                |hardware| {
+                    settings.push(hardware);
+                    if hardware {
+                        return Err("hardware settings unavailable".into());
+                    }
+                    Ok(hardware)
+                },
+                |attrs| {
+                    attempts.push(attrs.copied());
+                    if attrs.is_some() && !software_supported {
+                        return Err("low latency unavailable".into());
+                    }
+                    Ok(attrs.copied())
+                },
+            )
+            .unwrap();
+            assert_eq!(settings, [true, false]);
+            if software_supported {
+                assert_eq!(attempts, [Some(false)]);
+                assert_eq!(selected, Some(false));
+            } else {
+                assert_eq!(attempts, [Some(false), None]);
+                assert_eq!(selected, None);
+            }
         }
     }
 
@@ -4057,6 +4432,20 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(err, "transient frame failure");
+
+            let err = write_video_sample_with(
+                &sink_writer,
+                video_idx + 1,
+                frame_bytes,
+                3 * duration_hns,
+                duration_hns,
+                |dst| {
+                    dst.fill(0);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(err.starts_with("WriteSample: "), "{err}");
 
             sink_writer.Finalize().unwrap();
         }
@@ -4184,10 +4573,13 @@ mod tests {
                 test_region(0, 0, 64, 64),
             )
             .unwrap();
-            // Same use as the lifecycle test: a capture before the release. Its
-            // result is not under test; the lifecycle test tolerates BitBlt errors.
+            // A rejected output buffer must leave the capturer's handles intact.
             let mut dst = vec![0u8; 64 * 64 * 4];
-            let _ = capturer.capture_into(&mut dst, 64, 64, &mut Vec::new());
+            let err = capturer
+                .capture_into(&mut dst[1..], 64, 64, &mut Vec::new())
+                .unwrap_err();
+            assert_eq!(err, "Output buffer is smaller than frame dimensions");
+            assert!(dst.iter().all(|&byte| byte == 0));
             let handles = [capturer.hbm.0, capturer.hdc_mem.0, capturer.hdc_monitor.0];
             for handle in handles {
                 assert_ne!(GetObjectType(HGDIOBJ(handle)), 0);
@@ -4209,15 +4601,21 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn test_record_gdi_region_capturer_and_recording_session_lifecycle() {
-        let Ok(screens) = screenshots::Screen::all() else {
-            return;
-        };
-        let Some(screen) = screens.first() else {
-            return;
-        };
+        let screens = screenshots::Screen::all().unwrap();
+        let screen = screens
+            .first()
+            .expect("Windows reports at least one screen");
 
-        // 1. Direct GdiRegionCapturer test: exact dimensions & padded dimensions
-        unsafe {
+        // Use a white memory bitmap so the copy and padding checks are
+        // deterministic even on a desktop where screen reads are restricted.
+        let can_read_display = unsafe {
+            use windows::Win32::Graphics::Gdi::{PatBlt, WHITENESS};
+            let source = GdiRegionCapturer::new(
+                screen.display_info.raw_handle.0 as isize,
+                test_region(0, 0, 64, 64),
+            )
+            .unwrap();
+            PatBlt(source.hdc_mem, 0, 0, 64, 64, WHITENESS).unwrap();
             let exact_capturer = GdiRegionCapturer::new(
                 screen.display_info.raw_handle.0 as isize,
                 test_region(0, 0, 64, 64),
@@ -4225,33 +4623,40 @@ mod tests {
             .unwrap();
             let mut dst = vec![0u8; 64 * 64 * 4];
             let mut scratch = Vec::new();
-            if exact_capturer
-                .capture_into(&mut dst, 64, 64, &mut scratch)
-                .is_ok()
-            {
-                assert!(scratch.is_empty());
-            }
+            exact_capturer
+                .capture_from(source.hdc_mem, &mut dst, 64, 64, &mut scratch)
+                .unwrap();
+            assert!(scratch.is_empty());
+            assert_eq!(&dst[..3], &[255; 3]);
 
             let padded_capturer = GdiRegionCapturer::new(
                 screen.display_info.raw_handle.0 as isize,
                 test_region(0, 0, 60, 60),
             )
             .unwrap();
-            if padded_capturer
-                .capture_into(&mut dst, 64, 64, &mut scratch)
-                .is_ok()
-            {
-                assert!(scratch.is_empty());
-            }
+            padded_capturer
+                .capture_from(source.hdc_mem, &mut dst, 64, 64, &mut scratch)
+                .unwrap();
+            assert!(scratch.is_empty());
+            assert_eq!(&dst[..3], &[0; 3]);
+            assert_eq!(&dst[4 * 64 * 4..][..3], &[255; 3]);
 
             let mut dst_80 = vec![0u8; 80 * 80 * 4];
-            if padded_capturer
-                .capture_into(&mut dst_80, 80, 80, &mut scratch)
+            padded_capturer
+                .capture_from(source.hdc_mem, &mut dst_80, 80, 80, &mut scratch)
+                .unwrap();
+            assert_eq!(scratch.len(), 64 * 64 * 4);
+            let allocation = scratch.as_ptr();
+            padded_capturer
+                .capture_from(source.hdc_mem, &mut dst_80, 80, 80, &mut scratch)
+                .unwrap();
+            assert_eq!(scratch.as_ptr(), allocation);
+            assert_eq!(&dst_80[..4], &[0, 0, 0, 255]);
+
+            exact_capturer
+                .capture_into(&mut dst, 64, 64, &mut scratch)
                 .is_ok()
-            {
-                assert_eq!(scratch.len(), 64 * 64 * 4);
-            }
-        }
+        };
 
         // 2. RecordingSession::start_in_dir short live capture & stop
         let temp_dir = std::env::temp_dir().join(format!(
@@ -4268,12 +4673,15 @@ mod tests {
             temp_dir.clone(),
         )
         .unwrap();
-        assert!(session.output_path().starts_with(&temp_dir));
-        let _ = session.is_finished();
+        let output = session.output_path().clone();
+        assert!(output.starts_with(&temp_dir));
         std::thread::sleep(Duration::from_millis(80));
-        if let Ok(saved_path) = session.stop() {
-            assert!(saved_path.exists());
-        }
+        let saved = session.stop();
+        // A sandbox may enumerate a display but deny BitBlt. In that case the
+        // writer must report MF_E_SINK_NO_SAMPLES_PROCESSED at finalization.
+        assert_eq!(saved.is_ok(), can_read_display, "{saved:?}");
+        assert!(saved.is_ok() || matches!(saved, Err(ref e) if e.contains("0xC00D4A44")));
+        assert!(!can_read_display || output.metadata().unwrap().len() > 0);
 
         // 3. RecordingSession::start_in_dir with nonexistent screen origin
         let bad_session = RecordingSession::start_in_dir(
@@ -4364,6 +4772,90 @@ mod tests {
         let (t_jump, d_jump, dl_jump) = pacer.next_frame(start + Duration::from_millis(105));
         assert_eq!((t_jump, d_jump), (1_000_000, 333_333));
         assert_eq!(dl_jump, start + Duration::from_nanos(133_333_333));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sample_pool_recycles_capture_slot_while_sample_is_in_flight() {
+        // SAFETY: The sample and pool are dropped before the MF and COM guards.
+        unsafe {
+            let _co = CoGuard::init().unwrap();
+            let _mf = MfGuard::startup().unwrap();
+            let mut pool = SamplePool::new(4);
+            let (recycle_tx, recycle_rx) = mpsc::sync_channel(1);
+            let sample = pool.prepare_frame(vec![1, 2, 3, 4], &recycle_tx).unwrap();
+            let mut slot = recycle_rx.try_recv().unwrap();
+            slot.fill(0);
+            let buffer = sample.GetBufferByIndex(0).unwrap();
+            assert_eq!(buffer.GetCurrentLength().unwrap(), 4);
+            let mut stored = [0; 4];
+            fill_locked_media_buffer_with(&buffer, 4, |bytes| {
+                stored.copy_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(stored, [1, 2, 3, 4]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn sample_pool_rejects_sizes_that_truncate_to_a_small_buffer() {
+        // SAFETY: The pool and any allocated samples are dropped before MF and COM.
+        // Never attempt to write into a buffer whose size may have been truncated.
+        unsafe {
+            let _co = CoGuard::init().unwrap();
+            let _mf = MfGuard::startup().unwrap();
+            let mut pool = SamplePool::new(u32::MAX as usize + 17);
+            let (recycle_tx, recycle_rx) = mpsc::sync_channel(1);
+            let result = pool.prepare_frame(vec![9; 16], &recycle_tx);
+            assert!(matches!(result, Err(ref e) if e.contains("frame size")));
+            assert!(pool.samples.is_empty());
+            assert_eq!(recycle_rx.try_recv().unwrap(), vec![9; 16]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sample_pool_recycles_capture_slot_when_replaced_buffer_is_too_small() {
+        use windows::Win32::Media::MediaFoundation::MFCreateMemoryBuffer;
+
+        // SAFETY: Release all external references before the pool reacquires the sample.
+        unsafe {
+            let _co = CoGuard::init().unwrap();
+            let _mf = MfGuard::startup().unwrap();
+            let mut pool = SamplePool::new(64);
+            let (sample, original) = pool.acquire().unwrap();
+            sample.RemoveAllBuffers().unwrap();
+            sample.AddBuffer(&MFCreateMemoryBuffer(4).unwrap()).unwrap();
+            drop((sample, original));
+
+            let (recycle_tx, recycle_rx) = mpsc::sync_channel(1);
+            let err = pool.prepare_frame(vec![9; 64], &recycle_tx).unwrap_err();
+            assert_eq!(err, "Media buffer cannot hold the recording frame");
+            assert_eq!(recycle_rx.try_recv().unwrap(), vec![9; 64]);
+            assert_eq!(pool.samples[0].GetTotalLength().unwrap(), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sample_pool_skips_a_sample_whose_buffer_was_detached() {
+        // SAFETY: Release the buffer and sample before reusing the pool.
+        unsafe {
+            let _co = CoGuard::init().unwrap();
+            let _mf = MfGuard::startup().unwrap();
+            let mut pool = SamplePool::new(16);
+            let (sample, buffer) = pool.acquire().unwrap();
+            sample.RemoveAllBuffers().unwrap();
+            drop((sample, buffer));
+
+            let (replacement, buffer) = pool.acquire().unwrap();
+            assert_eq!(replacement.GetBufferCount().unwrap(), 1);
+            assert_eq!(buffer.GetMaxLength().unwrap(), 16);
+            assert_eq!(pool.samples[0].GetBufferCount().unwrap(), 0);
+        }
     }
 
     #[cfg(windows)]

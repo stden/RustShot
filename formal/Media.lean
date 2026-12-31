@@ -69,6 +69,38 @@ def Size.area (s : Size) := s.w * s.h
 def Size.stride (s : Size) := s.w * 4
 def Size.bytes (s : Size) := s.stride * s.h
 
+/-- Window extents must fit positive GDI dimensions. Compute the exact length
+before comparing with the target's isize::MAX (the Rust allocation limit). -/
+def windowBytes (s : Size) (maxSlice : Nat) : Option Nat :=
+  if 0 < s.w ∧ s.w < 2^31 ∧ 0 < s.h ∧ s.h < 2^31 ∧ s.bytes ≤ maxSlice then
+    some s.bytes
+  else none
+
+/-- Media Foundation accepts a DWORD length even on a 64-bit target. -/
+def mediaBytes (s : Size) (maxSlice : Nat) : Option Nat :=
+  if s.bytes ≤ maxSlice ∧ s.bytes < 2^32 then some s.bytes else none
+
+/-- A successful Lock with a non-null pointer provides its actual capacity.
+No mutable frame slice is created for a null pointer or a short buffer. -/
+def writableFrame (s : Size) (maxSlice : Nat) (locked : Option Nat) : Option Nat := do
+  let bytes ← mediaBytes s maxSlice
+  let capacity ← locked
+  if bytes ≤ capacity then some bytes else none
+
+theorem writableFrame_iff (s : Size) (maxSlice capacity n : Nat) :
+    writableFrame s maxSlice (some capacity) = some n ↔
+      n = s.bytes ∧ n ≤ maxSlice ∧ n < 2^32 ∧ n ≤ capacity := by
+  unfold writableFrame mediaBytes
+  by_cases room : s.bytes ≤ capacity <;> split <;> simp [room] <;> omega
+
+example : windowBytes ⟨2147483647, 2147483647⟩ (2^63 - 1) = none := by decide
+example : mediaBytes ⟨32768, 32768⟩ (2^63 - 1) = none := by decide
+example : mediaBytes ⟨32768, 16384⟩ (2^31 - 1) = none := by decide
+example : mediaBytes ⟨1920, 1080⟩ (2^31 - 1) = some 8294400 := by decide
+example : writableFrame ⟨64, 64⟩ (2^63 - 1) (some 16383) = none := by decide
+example : writableFrame ⟨64, 64⟩ (2^63 - 1) none = none := by decide
+example : writableFrame ⟨64, 64⟩ (2^63 - 1) (some 16384) = some 16384 := by decide
+
 structure Region where
   x : Int
   y : Int

@@ -177,6 +177,17 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashSet;
 
+    #[cfg(windows)]
+    #[test]
+    fn native_registrar_reports_unsupported_and_unregistered_keys() {
+        let registry = global_hotkey::GlobalHotKeyManager::new().unwrap();
+        let key = HotKey::new(None, global_hotkey::hotkey::Code::Unidentified);
+        let rejected = HotkeyRegistrar::register(&registry, key).unwrap_err();
+        assert!(rejected.contains("Unknown VKCode"), "{rejected}");
+        let missing = HotkeyRegistrar::unregister(&registry, key).unwrap_err();
+        assert!(missing.to_lowercase().contains("unregister"), "{missing}");
+    }
+
     #[derive(Default)]
     struct Registry {
         keys: RefCell<HashSet<u32>>,

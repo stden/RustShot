@@ -2,7 +2,7 @@ import Std
 
 /-!
 Executable control decisions from cli.rs, main.rs, tray.rs, hotkeys.rs,
-child_process.rs, folder.rs and latency.rs. Inputs stand for observed OS results.
+settings_dialog.rs, child_process.rs, folder.rs and latency.rs. Inputs stand for observed OS results.
 Times are nonnegative ticks, with milliseconds for named polling intervals.
 Cost comments count fixed-width Rust operations and exclude OS and device waits.
 -/
@@ -231,6 +231,109 @@ def afterRestore (w : Watch) (u : Update) (saved : Bool) (stamp : Option FileSta
 #guard (pollSettings (afterRestore ⟨500, none⟩ .invalid true (some ⟨none, 3⟩))
   500 (some ⟨none, 3⟩)).2 == false
 
+/-! ## Application startup (main.rs and settings_dialog.rs)
+The trace begins after logging and DPI setup. An absent request means clap
+would terminate during parsing. Native operations supply the observed results.
+-/
+
+inductive Platform where
+  | linux | mac | windows
+  deriving DecidableEq
+
+structure StartupChecks where
+  gtkOK : Bool := true
+  loopOK : Bool := true
+  managerOK : Bool := true
+  keys : Option Keys := none
+  registerOK : Change → Bool := fun _ => true
+
+inductive StartupStep where
+  | settingsDialog | parse | run (mode : Mode)
+  | initGtk | buildLoop | createManager | readStamp | loadSettings | syncAutorun
+  | bind | launch (keys : Keys) | failure | panic
+  deriving DecidableEq
+
+/-- The manager must exist before loading settings. Stamping before loading
+allows the next poll to observe an intervening edit. On Windows the settings
+loader synchronizes autorun even when the subsequent hotkey binding fails. -/
+def startTray (p : Platform) (s : StartupChecks) : List StartupStep :=
+  let bound : StartupStep := match rebind none s.keys s.registerOK with
+    | .applied keys => .launch keys
+    | _ => .failure
+  let load := [StartupStep.readStamp, .loadSettings] ++
+    (if p = .windows then [.syncAutorun] else []) ++ [.bind, bound]
+  let manager := StartupStep.createManager :: (if s.managerOK then load else [.failure])
+  let loop := StartupStep.buildLoop :: (if s.loopOK then manager else [.panic])
+  if p = .linux then .initGtk :: (if s.gtkOK then loop else [.failure]) else loop
+
+def startup (p : Platform) (dialogEnv : Option String) (parsed : Option Request)
+    (s : StartupChecks) : List StartupStep :=
+  if p = .windows ∧ dialogEnv = some "1" then [.settingsDialog] else
+    .parse :: match parsed with
+      | none => []
+      | some r => match mode r with
+        | .tray => startTray p s
+        | other => [.run other]
+
+theorem dialogBypassesParsing (parsed : Option Request) (s : StartupChecks) :
+    startup .windows (some "1") parsed s = [.settingsDialog] := by simp [startup]
+
+private theorem launchIff (p : Platform) (s : StartupChecks) (keys : Keys) :
+    .launch keys ∈ startTray p s ↔
+      (p = .linux → s.gtkOK = true) ∧ s.loopOK = true ∧ s.managerOK = true ∧
+      rebind none s.keys s.registerOK = .applied keys := by
+  unfold startTray
+  generalize rebind none s.keys s.registerOK = update
+  cases p <;> simp
+  all_goals repeat' (split <;> simp_all)
+  all_goals exact eq_comm
+
+/-- Reaching launch hands the registered keys to the event loop. Failures
+inside the running event loop are outside the startup trace. -/
+theorem startupLaunchIff (p : Platform) (env : Option String) (r : Request)
+    (s : StartupChecks) (keys : Keys) :
+    .launch keys ∈ startup p env (some r) s ↔
+      ¬ (p = .windows ∧ env = some "1") ∧ mode r = .tray ∧
+      (p = .linux → s.gtkOK = true) ∧ s.loopOK = true ∧ s.managerOK = true ∧
+      rebind none s.keys s.registerOK = .applied keys := by
+  by_cases dialog : p = .windows ∧ env = some "1"
+  · simp [startup, dialog]
+  · cases h : mode r <;> simp [startup, dialog, h, launchIff]
+
+/-- The resumed callback retries a failed creation and keeps a live icon. The Boolean
+records whether the callback requests creation on this resume. -/
+def resumeIcon (current created : Option Nat) : Bool × Option Nat :=
+  (current.isNone, current.orElse fun _ => created)
+
+theorem liveIconIsStable (id : Nat) (created : Option Nat) :
+    resumeIcon (some id) created = (false, some id) := rfl
+
+example : startup .windows (some "1") (some { record := true }) {} =
+    [.settingsDialog] := by decide
+example : startup .windows (some "1") none {} = [.settingsDialog] := by decide
+example : startup .windows (some "0") (some { record := true }) {} =
+    [.parse, .run .record] := by decide
+example : startup .linux (some "1") (some {}) { gtkOK := false } =
+    [.parse, .initGtk, .failure] := by decide
+example : startup .mac none (some {}) { loopOK := false } =
+    [.parse, .buildLoop, .panic] := by decide
+example : startup .windows none (some {}) { managerOK := false } =
+    [.parse, .buildLoop, .createManager, .failure] := by decide
+example : startup .windows none (some {}) { keys := some ⟨1,1,3⟩ } =
+    [.parse, .buildLoop, .createManager, .readStamp, .loadSettings, .syncAutorun,
+      .bind, .failure] := by decide
+example : startup .linux none (some {}) { keys := some ⟨1,2,3⟩ } =
+    [.parse, .initGtk, .buildLoop, .createManager, .readStamp, .loadSettings,
+      .bind, .launch ⟨1,2,3⟩] := by decide
+example : startup .windows none (some {}) {
+    keys := some ⟨1,2,3⟩, registerOK := fun op => decide (op ≠ .add 2) } =
+    [.parse, .buildLoop, .createManager, .readStamp, .loadSettings, .syncAutorun,
+      .bind, .failure] := by decide
+example : resumeIcon (resumeIcon none none).2 (some 7) = (true, some 7) := by decide
+example : resumeIcon (some 7) (some 8) = (false, some 7) := by decide
+
+/-! ## Tray command processing -/
+
 inductive Command where
   | capture | window | folder | toggle | settings | exit
   deriving DecidableEq, Repr
@@ -251,35 +354,86 @@ def shortcut (keys : Keys) (event : Nat × Bool) : Option Command :=
   else if event.1 == keys.record then some .toggle
   else none
 
-private def untilExit : List Command → List Command
-  | [] => []
-  | .exit :: _ => [.exit]
-  | cmd :: rest => cmd :: untilExit rest
+/-- process_commands consumes the first Exit and leaves the iterator's suffix unread. -/
+def dispatchBatch : List Command → List Command × List Command
+  | [] => ([], [])
+  | cmd :: rest =>
+    if cmd = .exit then ([cmd], rest) else
+      let (sent, pending) := dispatchBatch rest
+      (cmd :: sent, pending)
+
+theorem dispatchThroughExit (before after : List Command) (h : .exit ∉ before) :
+    dispatchBatch (before ++ .exit :: after) = (before ++ [.exit], after) := by
+  induction before with
+  | nil => simp [dispatchBatch]
+  | cons cmd rest ih =>
+    simp only [List.mem_cons, not_or] at h
+    simp [dispatchBatch, Ne.symm h.1, ih h.2]
+
+theorem dispatchWithoutExit (commands : List Command) (h : .exit ∉ commands) :
+    dispatchBatch commands = (commands, []) := by
+  induction commands with
+  | nil => rfl
+  | cons cmd rest ih =>
+    simp only [List.mem_cons, not_or] at h
+    simp [dispatchBatch, Ne.symm h.1, ih h.2]
 
 /-- Linux drains pending GTK events and selection results first. O(events) time.
 Rust streams commands. This model materializes the trace for inspection. -/
 def tray (keys : Keys) (events : List (Nat × Bool)) (clicks : List String) : List Command :=
-  events.filterMap (shortcut keys) ++ untilExit (clicks.filterMap menu)
+  (dispatchBatch (events.filterMap (shortcut keys) ++ clicks.filterMap menu)).1
 
-def nextWakeMs (linux : Bool) (now : Nat) := now + if linux then 40 else 250
+/-- Linux services GTK every 40 ms. Other platforms sleep until the settings
+deadline, keeping a future deadline and advancing a due one by a poll interval. -/
+def nextWakeMs (linux : Bool) (now nextCheck : Nat) :=
+  if linux then now + 40 else (pollSettings ⟨nextCheck, none⟩ now none).1.due
+
+theorem wake_after_tick (linux : Bool) (now nextCheck : Nat) :
+    now < nextWakeMs linux now nextCheck := by
+  cases linux <;> simp [nextWakeMs, pollSettings]
+  split <;> simp_all
 
 inductive TrayStep where
   | pollSettings (nextCheckMs : Nat) | serviceGtk | drainSelections
   | dispatch (cmd : Command) | wakeAt (timeMs : Nat)
   deriving DecidableEq
 
-/-- A tray tick consumes the ordered commands from tray. The exit command
-ends dispatch before winit schedules another wakeup. -/
-def tick (linux : Bool) (now nextCheck : Nat) (commands : List Command) : List TrayStep :=
+def beforeDispatch (linux : Bool) (now nextCheck : Nat) : List TrayStep :=
   let settings := if now ≥ nextCheck then [TrayStep.pollSettings (now + 500)] else []
   let desktop := if linux then [TrayStep.serviceGtk, .drainSelections] else []
-  let wake := if commands.getLast? = some .exit then [] else [TrayStep.wakeAt (nextWakeMs linux now)]
-  settings ++ desktop ++ commands.map TrayStep.dispatch ++ wake
+  settings ++ desktop
+
+/-- Accept the complete command stream, including any commands after Exit. -/
+def tick (linux : Bool) (now nextCheck : Nat) (commands : List Command) : List TrayStep :=
+  let sent := (dispatchBatch commands).1
+  let wake := if sent.getLast? = some .exit then []
+              else [TrayStep.wakeAt (nextWakeMs linux now nextCheck)]
+  beforeDispatch linux now nextCheck ++ sent.map TrayStep.dispatch ++ wake
+
+theorem tickStopsAtExit (linux : Bool) (now nextCheck : Nat)
+    (before after : List Command) (h : .exit ∉ before) :
+    tick linux now nextCheck (before ++ .exit :: after) =
+      beforeDispatch linux now nextCheck ++ before.map TrayStep.dispatch ++ [.dispatch .exit] := by
+  simp [tick, dispatchThroughExit before after h, List.append_assoc]
+
+theorem tickSchedulesWake (linux : Bool) (now nextCheck : Nat)
+    (commands : List Command) (h : .exit ∉ commands) :
+    tick linux now nextCheck commands =
+      beforeDispatch linux now nextCheck ++ commands.map TrayStep.dispatch ++
+        [.wakeAt (nextWakeMs linux now nextCheck)] := by
+  have last : commands.getLast? ≠ some .exit := fun eq => h (List.mem_of_getLast? eq)
+  simp [tick, dispatchWithoutExit commands h, last]
 
 example : tray ⟨1,2,3⟩ [(2,false), (9,true), (3,true)] ["capture","exit","settings"] =
     [.toggle,.capture,.exit] := by decide
 
 example : tick true 20 100 [.exit] = [.serviceGtk, .drainSelections, .dispatch .exit] := by decide
+example : tick false 20 100 [.exit, .folder] = [.dispatch .exit] := by decide
+example : tick true 500 500 [.settings, .exit, .window, .exit] =
+    [.pollSettings 1000, .serviceGtk, .drainSelections, .dispatch .settings, .dispatch .exit] :=
+  by decide
+example : tick false 20 100 [] = [.wakeAt 100] := by decide
+example : tick false 100 100 [] = [.pollSettings 600, .wakeAt 600] := by decide
 
 /-! ## Selection, recording and process ownership
 These transitions cost O(1) per event. Image transfer and saving are external.
@@ -298,17 +452,85 @@ def deliver (linux piped : Bool) : Selection → Delivery
   | .error => .reportError
   | .ready => if linux then (if piped then .sendToTray else .ownAndWait) else .copy
 
+/-! ## Active window capture and SaveWorker (main.rs)
+The hotkey thread attempts the clipboard write before submitting a disk job.
+Admission only means that the worker accepted the job. -/
+
 inductive WindowStep where
-  | capture | copy | logCopyError | saveInBackground
+  | capture | logCaptureError | copy | logCopyError | tryEnqueue
   deriving DecidableEq
 
 def windowCapture (captured copied : Bool) : List WindowStep :=
-  if !captured then [.capture]
-  else if copied then [.capture, .copy, .saveInBackground]
-  else [.capture, .copy, .logCopyError, .saveInBackground]
+  if !captured then [.capture, .logCaptureError]
+  else if copied then [.capture, .copy, .tryEnqueue]
+  else [.capture, .copy, .logCopyError, .tryEnqueue]
 
-theorem copyFailureStillSaves : (windowCapture true false).getLast? = some .saveInBackground :=
-  by decide
+inductive Admission where
+  | notAttempted | unavailable | full | accepted
+  deriving DecidableEq
+
+/-- SAVE_WORKER_QUEUE_CAPACITY counts waiting jobs, excluding the running job. -/
+def saveCapacity : Nat := 8
+
+/-- Snapshot at try_send. An unavailable worker failed to start or disconnected.
+Job identifiers stand for captured images in receive order. -/
+def enqueueWindow (captured available : Bool) (pending : List Nat) (job : Nat) :
+    Admission × List Nat :=
+  if !captured then (.notAttempted, pending)
+  else if !available then (.unavailable, pending)
+  else if pending.length < saveCapacity then (.accepted, pending ++ [job])
+  else (.full, pending)
+
+theorem admissionIff (captured copied available : Bool) (pending : List Nat) (job : Nat) :
+    (enqueueWindow captured available pending job).1 = .accepted ↔
+      (windowCapture captured copied).getLast? = some .tryEnqueue ∧
+      available = true ∧ pending.length < saveCapacity := by
+  by_cases room : pending.length < saveCapacity <;>
+    cases captured <;> cases copied <;> cases available <;> simp [windowCapture, enqueueWindow, room]
+
+theorem queueAfterAttempt (captured available : Bool) (pending : List Nat) (job : Nat) :
+    (enqueueWindow captured available pending job).2 =
+      if (enqueueWindow captured available pending job).1 = .accepted then pending ++ [job]
+      else pending := by
+  by_cases room : pending.length < saveCapacity <;>
+    cases captured <;> cases available <;> simp [enqueueWindow, room]
+
+theorem saveQueueBound (captured available : Bool) (pending : List Nat) (job : Nat)
+    (bound : pending.length ≤ saveCapacity) :
+    (enqueueWindow captured available pending job).2.length ≤ saveCapacity := by
+  rw [queueAfterAttempt]
+  split
+  · rename_i accepted
+    have room := ((admissionIff captured true available pending job).mp accepted).2.2
+    simpa using Nat.succ_le_of_lt room
+  · exact bound
+
+/-- On normal shutdown the sender closes and the worker runs each pending job.
+A disk error is recorded as false and leaves subsequent jobs runnable. -/
+def drainWindow (writeOK : Nat → Bool) (pending : List Nat) : List (Nat × Bool) :=
+  pending.map fun job => (job, writeOK job)
+
+theorem drainPreservesOrder (writeOK : Nat → Bool) (pending : List Nat) :
+    (drainWindow writeOK pending).map Prod.fst = pending := by
+  simp [drainWindow, Function.comp_def]
+
+theorem acceptedDrainsLast (captured available : Bool) (pending : List Nat) (job : Nat)
+    (writeOK : Nat → Bool) (accepted : (enqueueWindow captured available pending job).1 = .accepted) :
+    drainWindow writeOK (enqueueWindow captured available pending job).2 =
+      drainWindow writeOK pending ++ [(job, writeOK job)] := by
+  rw [queueAfterAttempt, if_pos accepted]
+  simp [drainWindow]
+
+example : windowCapture false true = [.capture, .logCaptureError] := by decide
+example : windowCapture true true = [.capture, .copy, .tryEnqueue] := by decide
+example : windowCapture true false = [.capture, .copy, .logCopyError, .tryEnqueue] := by decide
+example : enqueueWindow false true [1] 2 = (.notAttempted, [1]) := by decide
+example : enqueueWindow true true (List.range 8) 8 = (.full, List.range 8) := by decide
+example : enqueueWindow true false [1] 2 = (.unavailable, [1]) := by decide
+example : enqueueWindow true true (List.range 7) 7 = (.accepted, List.range 8) := by decide
+example : drainWindow (· != 2) [2, 1] = [(2, false), (1, true)] := by decide
+
+/-! ## Child processes and recording -/
 
 inductive Child where
   | absent | running | exited | probeError
@@ -374,13 +596,67 @@ theorem noRecordingAfterStop (started : Bool) :
 example : childAfter true false .running = .absent := by decide
 example : afterClose 5000 .running = .killAndReap := by decide
 
+/-! ## Tray shutdown (main.rs and child_process.rs) -/
+
+inductive OwnedChild where
+  | selection | recording
+  deriving DecidableEq
+
+structure TrayResources where
+  selection : Bool := false
+  recording : Bool := false
+  /-- None means no worker. An idle worker still has a sender and a join handle. -/
+  waiting : Option (List Nat) := none
+  deriving DecidableEq
+
+inductive Cleanup where
+  | stop (child : OwnedChild) | report (child : OwnedChild)
+  | closeSender | joinWorker (results : List (Nat × Bool))
+  deriving DecidableEq
+
+/-- Both child stops run before Rust combines their results with Result::and.
+The join records the outcomes of the waiting jobs under normal worker completion.
+Disk writes can overlap child shutdown. The trace orders the cleanup calls. -/
+def closeTray (r : TrayResources) (stopOK : OwnedChild → Bool) (writeOK : Nat → Bool) :
+    List Cleanup × TrayResources :=
+  let children : List OwnedChild := (if r.selection then [.selection] else []) ++
+    (if r.recording then [.recording] else [])
+  let firstError := children.find? fun child => !stopOK child
+  let worker : List Cleanup := match r.waiting with
+    | none => []
+    | some jobs => [.closeSender, .joinWorker (drainWindow writeOK jobs)]
+  (children.map Cleanup.stop ++ firstError.toList.map Cleanup.report ++ worker, {})
+
+theorem firstFailureStillStopsRecorder (jobs : Option (List Nat)) (stopOK : OwnedChild → Bool)
+    (writeOK : Nat → Bool) (failed : stopOK .selection = false) :
+    (closeTray ⟨true, true, jobs⟩ stopOK writeOK).1.take 3 =
+      [.stop .selection, .stop .recording, .report .selection] := by
+  simp [closeTray, failed]
+
+theorem joinPreservesWaitingJobs (r : TrayResources) (jobs : List Nat)
+    (stopOK : OwnedChild → Bool) (writeOK : Nat → Bool) :
+    ∃ results, (closeTray {r with waiting := some jobs} stopOK writeOK).1.getLast? =
+      some (.joinWorker results) ∧ results.map Prod.fst = jobs := by
+  exact ⟨drainWindow writeOK jobs, by simp [closeTray], drainPreservesOrder writeOK jobs⟩
+
+/-- Drop after explicit shutdown has no remaining handles or jobs to process. -/
+theorem secondCloseIsEmpty (r : TrayResources) (stopOK : OwnedChild → Bool)
+    (writeOK : Nat → Bool) :
+    closeTray (closeTray r stopOK writeOK).2 stopOK writeOK = ([], {}) := by
+  rfl
+
+example : (closeTray ⟨true, true, some [3,5]⟩ (fun _ => false) (· != 3)).1 =
+    [.stop .selection, .stop .recording, .report .selection, .closeSender,
+     .joinWorker [(3, false), (5, true)]] := by decide
+example : (closeTray ⟨false, true, none⟩ (fun _ => false) (fun _ => true)).1 =
+    [.stop .recording, .report .recording] := by decide
+example : (closeTray ⟨false, false, some []⟩ (fun _ => true) (fun _ => true)).1 =
+    [.closeSender, .joinWorker []] := by decide
+
 /-! ## Opening the screenshots folder
 A failed directory creation suppresses launch. Windows checks UTF-16 code units
 in O(path length) time and space and treats only status values above 32 as success.
 -/
-
-inductive Platform where
-  | linux | mac | windows
 
 inductive FolderAction where
   | abort | launch (program : String) | shellExecute (path : List UInt16)

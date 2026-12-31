@@ -98,6 +98,21 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_directory_deleted_before_open_reports_a_native_error() {
+        crate::windows_test::on_hidden_desktop(|| {
+            let root = tempfile::tempdir().unwrap();
+            let removed = root.path().join("missing");
+            let error = open_directory(&removed).unwrap_err();
+            assert!(
+                error.starts_with("Failed to open directory with ShellExecuteW"),
+                "{error}"
+            );
+            assert!(!removed.exists());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn open_directory_with_validates_and_dispatches_null_terminated_path() {
         let execute = |wide_path: &[u16]| {
             assert_eq!(wide_path.last(), Some(&0));
@@ -108,5 +123,9 @@ mod tests {
 
         let invalid = std::path::Path::new("C:\\Screenshots\0bad");
         assert!(open_directory_with(invalid, execute).is_err());
+        assert_eq!(
+            open_directory(invalid).unwrap_err(),
+            "Directory path contains a NUL character"
+        );
     }
 }

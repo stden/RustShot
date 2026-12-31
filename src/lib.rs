@@ -49,6 +49,10 @@
 #[path = "../tests/support/mod.rs"]
 mod desktop_test;
 
+#[cfg(all(test, windows))]
+#[path = "../tests/support/desktop.rs"]
+mod windows_test;
+
 #[cfg(windows)]
 mod gdi;
 mod simd;

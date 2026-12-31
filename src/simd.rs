@@ -484,30 +484,35 @@ mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn jpeg_simd_writes_only_the_packed_output() {
-        let src = sample_bytes(101);
-        for (supported, width, convert) in [
+        let src = sample_bytes(132);
+        let kernels = [
             (
                 std::arch::is_x86_feature_detected!("avx2"),
                 8,
                 rgb_avx2 as unsafe fn(*mut u8, &[u8]) -> usize,
             ),
             (std::arch::is_x86_feature_detected!("ssse3"), 4, rgb_ssse3),
-        ] {
-            if !supported {
-                continue;
-            }
-            for count in 0..=25 {
-                let rgba = &src[1..1 + 4 * count];
-                let mut dst = [0xA5; 96];
-                let mut expected = dst;
-                let pixels = count / width * width;
-                for i in 0..pixels {
-                    expected[1 + i * 3..4 + i * 3].copy_from_slice(&rgba[i * 4..i * 4 + 3]);
+        ];
+        for (_, width, convert) in kernels.into_iter().filter(|(supported, ..)| *supported) {
+            // Vary both load and store alignment across a full AVX2 vector.
+            for offset in 1..=32 {
+                for count in 0..=25 {
+                    let rgba = &src[offset..offset + 4 * count];
+                    let mut dst = [0xA5; 112];
+                    let mut expected = dst;
+                    let pixels = count / width * width;
+                    for i in 0..pixels {
+                        let start = offset + i * 3;
+                        expected[start..start + 3].copy_from_slice(&rgba[i * 4..i * 4 + 3]);
+                    }
+                    // SAFETY: CPU support was checked. All stores fit after the offset.
+                    let written = unsafe { convert(dst[offset..].as_mut_ptr(), rgba) };
+                    assert_eq!(written, pixels);
+                    assert_eq!(
+                        dst, expected,
+                        "width {width}, count {count}, offset {offset}"
+                    );
                 }
-                // SAFETY: CPU support was checked and the destination has room for all pixels.
-                let written = unsafe { convert(dst[1..].as_mut_ptr(), rgba) };
-                assert_eq!(written, pixels);
-                assert_eq!(dst, expected, "width {width}, count {count}");
             }
         }
     }

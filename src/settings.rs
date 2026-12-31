@@ -134,8 +134,12 @@ pub fn log_file_path() -> PathBuf {
 
 /// Load settings from disk, falling back to defaults.
 pub fn load_settings() -> Settings {
-    let path = settings_path();
-    match fs::read_to_string(&path) {
+    load_settings_from(&settings_path())
+}
+
+/// Read a specific file so a settings poll can use the same path for rollback.
+pub fn load_settings_from(path: &std::path::Path) -> Settings {
+    match fs::read_to_string(path) {
         Ok(content) => parse_settings_json(&content),
         Err(_) => Settings::default(),
     }
@@ -143,12 +147,16 @@ pub fn load_settings() -> Settings {
 
 /// Save settings to disk as JSON.
 pub fn save_settings(settings: &Settings) -> Result<(), String> {
-    let path = settings_path();
+    save_settings_to(&settings_path(), settings)
+}
+
+/// Persist settings to the specified file, creating its parent if needed.
+pub fn save_settings_to(path: &std::path::Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {}", e))?;
     }
     let json = format_settings_json(settings);
-    fs::write(&path, json).map_err(|e| format!("Failed to write settings: {}", e))
+    fs::write(path, json).map_err(|e| format!("Failed to write settings: {}", e))
 }
 
 /// Open the settings file in the default editor (or create it with defaults first).

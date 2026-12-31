@@ -162,6 +162,7 @@ mod tests {
     const HELPER_MODE: &str = "RUSTSHOT_CHILD_PROCESS_TEST_MODE";
     const READY: &str = "RUSTSHOT_CHILD_READY";
     const STOPPED: &str = "RUSTSHOT_CHILD_STOPPED";
+    const WATCHDOG_EXPIRED: &str = "RUSTSHOT_CHILD_WATCHDOG_EXPIRED";
 
     #[test]
     fn missing_helper_signal_terminates_and_reaps_the_child() {
@@ -184,8 +185,10 @@ mod tests {
     #[test]
     fn watchdog_bounds_a_helper_left_running_without_a_stop_signal() {
         let (mut child, exited) = spawn_helper("watchdog");
-        wait_for_signal(&mut child, exited, Duration::from_secs(5)).unwrap();
-        assert_eq!(child.wait().unwrap().code(), Some(99));
+        let output = wait_for_signal(&mut child, exited, Duration::from_secs(5)).unwrap();
+        assert!(!child.wait().unwrap().success());
+        assert!(output.contains(WATCHDOG_EXPIRED), "{output}");
+        assert!(!output.contains(STOPPED));
     }
 
     fn wait_for_signal<T>(
@@ -236,11 +239,18 @@ mod tests {
     }
 
     #[test]
-    fn subprocess_helper() {
+    fn subprocess_helper() -> Result<(), &'static str> {
         let Ok(mode) = std::env::var(HELPER_MODE) else {
-            return;
+            return Ok(());
         };
-        let stop = (mode == "recording").then(|| RecordingStop::listen(std::io::stdin()).unwrap());
+        // Keep the idle channel connected so helpers that ignore stdin stay
+        // alive until their owner kills them or the watchdog expires.
+        let (_keep_alive, idle) = mpsc::channel();
+        let stop = if mode == "recording" {
+            RecordingStop::listen(std::io::stdin()).unwrap().receiver
+        } else {
+            idle
+        };
         println!("{READY}");
         std::io::stdout().flush().unwrap();
         // Keep a failed regression test from leaving a helper behind forever.
@@ -249,20 +259,25 @@ mod tests {
         } else {
             Duration::from_secs(15)
         };
-        std::thread::spawn(move || {
-            std::thread::sleep(watchdog);
-            std::process::exit(99);
-        });
-        if let Some(stop) = stop {
-            stop.wait();
-            std::thread::sleep(Duration::from_millis(100));
-            println!("{STOPPED}");
+        if stop.recv_timeout(watchdog) == Err(mpsc::RecvTimeoutError::Timeout) {
+            println!("{WATCHDOG_EXPIRED}");
             std::io::stdout().flush().unwrap();
-            std::process::exit(0);
+            return Err(WATCHDOG_EXPIRED);
         }
-        loop {
-            std::thread::park();
-        }
+        std::thread::sleep(Duration::from_millis(100));
+        println!("{STOPPED}");
+        std::io::stdout().flush().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_stop_lets_the_recording_helper_finish_normally() {
+        let (mut child, exited) = spawn_helper("recording");
+        // Keep stdin open to distinguish the explicit signal from EOF.
+        child.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
+        let output = wait_for_signal(&mut child, exited, Duration::from_secs(5)).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(output.contains(STOPPED));
     }
 
     #[test]

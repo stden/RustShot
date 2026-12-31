@@ -361,11 +361,36 @@ mod tests {
     }
 
     #[test]
+    fn disabled_timer_never_consults_the_clock_to_pause() {
+        let start = Instant::now();
+        let reads = std::cell::Cell::new(0);
+        let clock = || {
+            reads.set(reads.get() + 1);
+            start
+        };
+        let mut disabled = RequestTimer::new(false);
+        disabled.pause_with(clock);
+        assert_eq!(disabled.finish_at(start), None);
+        assert_eq!(reads.get(), 0);
+
+        let mut enabled = RequestTimer::starting_at(Some(start));
+        enabled.pause_with(clock);
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
     fn total_excludes_paused_human_selection_time() {
         let start = Instant::now();
         let mut timer = RequestTimer::starting_at(Some(start));
-        timer.pause_with(|| start + Duration::from_millis(4));
-        timer.pause_with(|| start + Duration::from_millis(5));
+        let mut timestamps = [4, 5].into_iter();
+        let mut clock = || start + Duration::from_millis(timestamps.next().unwrap());
+        timer.pause_with(&mut clock);
+        timer.pause_with(clock);
+        assert_eq!(
+            timestamps.next(),
+            Some(5),
+            "a second pause must not read the clock"
+        );
         timer.resume_at(start + Duration::from_millis(104));
         timer.resume_at(start + Duration::from_millis(105));
         let sample = timer.finish_at(start + Duration::from_millis(110)).unwrap();

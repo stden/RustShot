@@ -7,9 +7,8 @@ use windows::{
     core::PCWSTR,
     Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, CreateDCW, DeleteDC, DeleteObject, GetDIBits,
-        GetMonitorInfoW, GetObjectW, SelectObject, SetStretchBltMode, StretchBlt, BITMAP,
-        BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
-        MONITORINFOEXW, RGBQUAD, SRCCOPY, STRETCH_HALFTONE,
+        GetMonitorInfoW, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
+        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, SRCCOPY, STRETCH_HALFTONE,
     },
 };
 
@@ -80,12 +79,12 @@ fn capture(display: &DisplayInfo, x: i32, y: i32, width: i32, height: i32) -> Re
     );
 
     unsafe {
-        SelectObject(*compatible_dc_drop_box, HGDIOBJ::from(*h_bitmap_drop_box));
+        let previous = SelectObject(*compatible_dc_drop_box, HGDIOBJ::from(*h_bitmap_drop_box));
+        if previous.is_invalid() {
+            return Err(anyhow!("SelectObject failed"));
+        }
         SetStretchBltMode(*dcw_drop_box, STRETCH_HALFTONE);
-    };
-
-    unsafe {
-        StretchBlt(
+        let copied = StretchBlt(
             *compatible_dc_drop_box,
             0,
             0,
@@ -97,71 +96,56 @@ fn capture(display: &DisplayInfo, x: i32, y: i32, width: i32, height: i32) -> Re
             width,
             height,
             SRCCOPY,
-        )
-        .ok()?;
+        );
+        // GetDIBits requires a deselected bitmap, as does DeleteObject on error.
+        if SelectObject(*compatible_dc_drop_box, previous).is_invalid() {
+            return Err(anyhow!("Failed to deselect capture bitmap"));
+        }
+        copied.ok()?;
     };
 
-    let mut bitmap_info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: height, // 这里可以传递负数, 但是不知道为什么会报错
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: 0,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        bmiColors: [RGBQUAD::default(); 1],
-    };
-
-    let data = vec![0u8; (width * height) as usize * 4];
-    let buf_prt = data.as_ptr() as *mut _;
-
-    let is_success = unsafe {
+    read_bitmap(width, height, |info, pixels| unsafe {
         GetDIBits(
             *compatible_dc_drop_box,
             *h_bitmap_drop_box,
             0,
             height as u32,
-            Some(buf_prt),
-            &mut bitmap_info,
+            Some(pixels.as_mut_ptr().cast()),
+            info,
             DIB_RGB_COLORS,
-        ) == 0
-    };
+        )
+    })
+}
 
-    if is_success {
+fn read_bitmap(
+    width: i32,
+    height: i32,
+    read: impl FnOnce(&mut BITMAPINFO, &mut [u8]) -> i32,
+) -> Result<RgbaImage> {
+    if width <= 0 || height <= 0 {
+        return Err(anyhow!("Invalid bitmap dimensions"));
+    }
+    let len = (width as isize)
+        .checked_mul(height as isize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| anyhow!("Bitmap too large"))?;
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Ask GDI for top-down rows in the image's final order.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0; len as usize];
+    if read(&mut info, &mut pixels) != height {
         return Err(anyhow!("Get RGBA data failed"));
     }
-
-    let mut bitmap = BITMAP::default();
-    let bitmap_ptr = <*mut _>::cast(&mut bitmap);
-
-    unsafe {
-        // Get the BITMAP from the HBITMAP.
-        GetObjectW(
-            HGDIOBJ::from(*h_bitmap_drop_box),
-            mem::size_of::<BITMAP>() as i32,
-            Some(bitmap_ptr),
-        );
-    }
-
-    // 旋转图像,图像数据是倒置的
-    let mut chunks: Vec<Vec<u8>> = data
-        .chunks(width as usize * 4)
-        .map(|x| x.to_vec())
-        .collect();
-
-    chunks.reverse();
-
-    bgra_to_rgba_image(
-        bitmap.bmWidth as u32,
-        bitmap.bmHeight as u32,
-        chunks.concat(),
-    )
+    bgra_to_rgba_image(width as u32, height as u32, pixels)
 }
 
 pub fn capture_screen(display_info: &DisplayInfo) -> Result<RgbaImage> {
@@ -194,4 +178,32 @@ pub fn capture_screen_area_ignore_sf(
     height: u32,
 ) -> Result<RgbaImage> {
     capture(display_info, x, y, width as i32, height as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_top_down_bgra_directly_into_image_storage() {
+        let mut allocation = ptr::null();
+        let image = read_bitmap(1, 2, |info, pixels| {
+            assert_eq!(info.bmiHeader.biHeight, -2);
+            assert_eq!(info.bmiHeader.biBitCount, 32);
+            allocation = pixels.as_ptr();
+            pixels.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            2
+        })
+        .unwrap();
+        assert_eq!(image.as_raw().as_ptr(), allocation);
+        assert_eq!(image.get_pixel(0, 0).0, [3, 2, 1, 4]);
+        assert_eq!(image.get_pixel(0, 1).0, [7, 6, 5, 8]);
+    }
+
+    #[test]
+    fn rejects_incomplete_bitmap_reads() {
+        for rows in [0, 1] {
+            assert!(read_bitmap(1, 2, |_, _| rows).is_err());
+        }
+    }
 }

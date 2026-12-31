@@ -44,6 +44,9 @@ mod linux_desktop;
 mod selection_clipboard;
 #[cfg(windows)]
 mod settings_dialog;
+#[cfg(all(test, windows))]
+#[path = "../tests/support/windows.rs"]
+mod windows_test;
 
 /// Windows registry subkey for auto-start entries.
 #[cfg(windows)]
@@ -51,16 +54,16 @@ const AUTORUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 
 // Keep unit tests away from the real startup key, including calls through sync_autorun.
 #[cfg(windows)]
-static AUTORUN_KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    #[cfg(test)]
-    {
-        format!("Software\\RustShotTestAutorun_{}", std::process::id())
+static AUTORUN_KEY: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| autorun_key(cfg!(test).then(std::process::id)));
+
+#[cfg(windows)]
+fn autorun_key(test_pid: Option<u32>) -> String {
+    match test_pid {
+        Some(pid) => format!("Software\\RustShotTestAutorun_{pid}"),
+        None => AUTORUN_SUBKEY.to_owned(),
     }
-    #[cfg(not(test))]
-    {
-        AUTORUN_SUBKEY.to_owned()
-    }
-});
+}
 
 /// Registry value name used by RustShot.
 #[cfg(windows)]
@@ -149,7 +152,7 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -215,11 +218,12 @@ impl From<CliFormat> for capture::Format {
 ///
 /// Owns the tray icon, global hotkey registrations, and handles to any
 /// spawned child processes (selection overlay, recording session).
-struct RustShotApp {
+struct RustShotApp<M = GlobalHotKeyManager> {
     _tray: Option<tray_icon::TrayIcon>,
-    hotkey_manager: GlobalHotKeyManager,
+    hotkey_manager: M,
     hotkeys: hotkeys::HotkeyController,
     next_settings_check: std::time::Instant,
+    settings_file: PathBuf,
     settings_stamp: Option<FileStamp>,
     children: child_process::ChildProcesses,
     save_worker: SaveWorker,
@@ -256,31 +260,41 @@ struct SaveWorker {
 }
 
 impl SaveWorker {
-    fn ensure_started(&mut self) -> Result<&std::sync::mpsc::SyncSender<SaveJob>, String> {
-        if self.sender.is_none() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<SaveJob>(SAVE_WORKER_QUEUE_CAPACITY);
-            let join = std::thread::Builder::new()
-                .name("window-save".into())
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        job();
-                    }
-                })
-                .map_err(|e| format!("Failed to start window save worker: {e}"))?;
-            self.sender = Some(tx);
-            self.join = Some(join);
-        }
-        Ok(self.sender.as_ref().expect("worker sender initialized"))
+    fn spawn(rx: std::sync::mpsc::Receiver<SaveJob>) -> io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("window-save".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
     }
 
     fn enqueue(&mut self, job: impl FnOnce() + Send + 'static) -> bool {
-        let sender = match self.ensure_started() {
-            Ok(sender) => sender,
-            Err(e) => {
-                error!("{e}");
-                return false;
+        self.enqueue_with(job, Self::spawn)
+    }
+
+    fn enqueue_with(
+        &mut self,
+        job: impl FnOnce() + Send + 'static,
+        spawn: impl FnOnce(
+            std::sync::mpsc::Receiver<SaveJob>,
+        ) -> io::Result<std::thread::JoinHandle<()>>,
+    ) -> bool {
+        if self.sender.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(SAVE_WORKER_QUEUE_CAPACITY);
+            match spawn(rx) {
+                Ok(join) => {
+                    self.sender = Some(tx);
+                    self.join = Some(join);
+                }
+                Err(e) => {
+                    error!("Failed to start window save worker: {e}");
+                    return false;
+                }
             }
-        };
+        }
+        let sender = self.sender.as_ref().expect("worker sender initialized");
         match sender.try_send(Box::new(job)) {
             Ok(()) => true,
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
@@ -343,13 +357,21 @@ fn report_hotkey_error(message: &str) {
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 impl RustShotApp {
-    fn new() -> Result<Self, String> {
-        let manager = GlobalHotKeyManager::new()
-            .map_err(|e| format!("Failed to create hotkey manager: {e}"))?;
-        let settings_path = settings::settings_path();
-        let initial_settings = settings::load_settings();
-        let settings_stamp = file_stamp(&settings_path);
-        let hotkeys = hotkeys::HotkeyController::new(initial_settings.hotkeys, &manager)?;
+    fn new(load: impl FnOnce() -> settings::Settings) -> Result<Self, String> {
+        Self::with_hotkeys(GlobalHotKeyManager::new(), settings::settings_path(), load)
+    }
+}
+
+impl<M: hotkeys::HotkeyRegistrar> RustShotApp<M> {
+    fn with_hotkeys(
+        manager: Result<M, global_hotkey::Error>,
+        settings_file: PathBuf,
+        load: impl FnOnce() -> settings::Settings,
+    ) -> Result<Self, String> {
+        let manager = manager.map_err(|e| format!("Failed to create hotkey manager: {e}"))?;
+        // A concurrent edit after this stamp must be visible to the next poll.
+        let settings_stamp = file_stamp(&settings_file);
+        let hotkeys = hotkeys::HotkeyController::new(load().hotkeys, &manager)?;
 
         info!("Hotkeys registered");
 
@@ -361,6 +383,7 @@ impl RustShotApp {
             hotkey_manager: manager,
             hotkeys,
             next_settings_check: std::time::Instant::now() + std::time::Duration::from_millis(500),
+            settings_file,
             settings_stamp,
             children: child_process::ChildProcesses::default(),
             save_worker: SaveWorker::default(),
@@ -373,18 +396,33 @@ impl RustShotApp {
     }
 
     fn refresh_hotkeys(&mut self) {
-        let now = std::time::Instant::now();
+        if let Some(message) = self.poll_hotkeys(
+            std::time::Instant::now(),
+            file_stamp,
+            settings::load_settings_from,
+            settings::save_settings_to,
+        ) {
+            report_hotkey_error(&message);
+        }
+    }
+
+    fn poll_hotkeys(
+        &mut self,
+        now: std::time::Instant,
+        stamp: impl Fn(&Path) -> Option<FileStamp>,
+        load: impl FnOnce(&Path) -> settings::Settings,
+        save: impl FnOnce(&Path, &settings::Settings) -> Result<(), String>,
+    ) -> Option<String> {
         if now < self.next_settings_check {
-            return;
+            return None;
         }
         self.next_settings_check = now + std::time::Duration::from_millis(500);
-        let settings_path = settings::settings_path();
-        let current_stamp = file_stamp(&settings_path);
+        let current_stamp = stamp(&self.settings_file);
         if current_stamp == self.settings_stamp {
-            return;
+            return None;
         }
         self.settings_stamp = current_stamp;
-        let mut saved = settings::load_settings();
+        let mut saved = load(&self.settings_file);
         match self
             .hotkeys
             .update(saved.hotkeys.clone(), &self.hotkey_manager)
@@ -393,36 +431,60 @@ impl RustShotApp {
             Ok(false) => {}
             Err(error) => {
                 saved.hotkeys = self.hotkeys.bindings().clone();
-                let message = match settings::save_settings(&saved) {
+                let message = match save(&self.settings_file, &saved) {
                     Ok(()) => {
                         self.hotkeys.acknowledge_restored_bindings();
-                        self.settings_stamp = file_stamp(&settings_path);
+                        self.settings_stamp = stamp(&self.settings_file);
                         format!("{error}\n\nThe previous shortcuts were restored in Settings.")
                     }
                     Err(save_error) => format!("{error}\n\nCould not restore Settings: {save_error}. Edit the shortcuts in Settings and save again."),
                 };
-                report_hotkey_error(&message);
+                return Some(message);
             }
         }
+        None
     }
 
-    fn handle_window_capture(&mut self) {
-        let settings = settings::load_settings();
-        let format = settings_capture_format(&settings);
-        let screenshots_dir = settings.screenshots_dir;
-        let Some(rgba_image) =
-            capture_and_copy_window(capture::capture_active_window_image, |image| {
-                clipboard::copy_image(&mut self.clipboard, image)
-            })
-        else {
-            return;
-        };
-        self.save_worker.enqueue(move || {
-            match capture::save_captured_image_in_dir(&rgba_image, None, format, &screenshots_dir) {
-                Ok(path) => info!("Window screenshot saved to: {}", path.display()),
-                Err(e) => error!("Window capture error: {}", e),
+    /// Return false on Exit so no commands queued after it can run.
+    fn dispatch_command(
+        &mut self,
+        command: tray::MenuCommand,
+        command_for: impl FnOnce(PathBuf) -> Command,
+        load: impl FnOnce() -> settings::Settings,
+        capture_window: impl FnOnce() -> Result<image::RgbaImage, String>,
+    ) -> bool {
+        match command {
+            tray::MenuCommand::Capture => self.handle_capture(command_for),
+            tray::MenuCommand::CaptureWindow => self.handle_window_capture(load(), capture_window),
+            tray::MenuCommand::OpenFolder => open_screenshots_folder_at_with_handlers(
+                &load().screenshots_dir,
+                |dir| std::fs::create_dir_all(dir).map_err(|e| e.to_string()),
+                open_screenshot_directory,
+            ),
+            tray::MenuCommand::ToggleRecording => self.handle_recording_toggle(command_for),
+            tray::MenuCommand::Settings => {
+                #[cfg(windows)]
+                settings_dialog::show_settings_dialog();
+                #[cfg(not(windows))]
+                settings::open_settings_dialog();
             }
-        });
+            tray::MenuCommand::Exit => return false,
+        }
+        true
+    }
+
+    fn handle_window_capture(
+        &mut self,
+        settings: settings::Settings,
+        capture_window: impl FnOnce() -> Result<image::RgbaImage, String>,
+    ) {
+        handle_window_capture_with(
+            &mut self.save_worker,
+            settings,
+            capture_window,
+            |image| clipboard::copy_image(&mut self.clipboard, image),
+            |image, format, dir| capture::save_captured_image_in_dir(image, None, format, dir),
+        );
     }
 
     fn handle_capture(&mut self, command_for: impl FnOnce(PathBuf) -> Command) {
@@ -488,15 +550,6 @@ impl RustShotApp {
         }
     }
 
-    fn open_screenshots_folder(&self) {
-        let settings = settings::load_settings();
-        open_screenshots_folder_at_with_handlers(
-            &settings.screenshots_dir,
-            |dir| std::fs::create_dir_all(dir).map_err(|e| e.to_string()),
-            open_screenshot_directory,
-        );
-    }
-
     fn handle_recording_toggle(&mut self, command_for: impl FnOnce(PathBuf) -> Command) {
         let _ = toggle_recording_child_with(
             &mut self.children.recording,
@@ -542,13 +595,14 @@ where
     }
 }
 
-#[cfg(test)]
+/// The return value indicates admission to the save queue. Copying is independent.
 fn handle_window_capture_with<CaptureImg, CopyImg, SaveImg>(
+    worker: &mut SaveWorker,
     settings: settings::Settings,
     capture_image: CaptureImg,
     copy_image: CopyImg,
     save_image: SaveImg,
-) -> Option<std::thread::JoinHandle<()>>
+) -> bool
 where
     CaptureImg: FnOnce() -> Result<image::RgbaImage, String>,
     CopyImg: FnOnce(&image::RgbaImage) -> Result<(), String>,
@@ -558,13 +612,15 @@ where
 {
     let format = settings_capture_format(&settings);
     let screenshots_dir = settings.screenshots_dir;
-    let rgba_image = capture_and_copy_window(capture_image, copy_image)?;
-    Some(std::thread::spawn(move || {
-        match save_image(&rgba_image, format, &screenshots_dir) {
+    let Some(rgba_image) = capture_and_copy_window(capture_image, copy_image) else {
+        return false;
+    };
+    worker.enqueue(
+        move || match save_image(&rgba_image, format, &screenshots_dir) {
             Ok(path) => info!("Window screenshot saved to: {}", path.display()),
             Err(e) => error!("Window capture error: {}", e),
-        }
-    }))
+        },
+    )
 }
 
 fn spawn_selection_if_idle_with<Child, Status, GetExe, SpawnChild>(
@@ -887,24 +943,15 @@ fn tray_commands(
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-impl ApplicationHandler for RustShotApp {
+impl<M: hotkeys::HotkeyRegistrar> ApplicationHandler for RustShotApp<M> {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Err(e) = self.children.shutdown() {
-            error!("Failed to stop child processes: {e}");
-        }
-        self.save_worker.shutdown();
+        self.shutdown(child_process::ChildProcesses::shutdown);
     }
 
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
         // Create tray icon when the event loop is ready
         if self._tray.is_none() {
-            match tray::create_tray() {
-                Ok(tray) => {
-                    info!("Tray icon created");
-                    self._tray = Some(tray);
-                }
-                Err(e) => error!("Failed to create tray icon: {}", e),
-            }
+            self.install_tray(tray::create_tray());
         }
     }
 
@@ -917,26 +964,47 @@ impl ApplicationHandler for RustShotApp {
             linux_desktop::service_events();
             self.receive_selection_result();
         }
-        for command in tray_commands(
+        let mut commands = tray_commands(
             self.hotkeys.keys(),
             GlobalHotKeyEvent::receiver().try_iter(),
             tray::menu_receiver().try_iter(),
-        ) {
-            match command {
-                tray::MenuCommand::Capture => self.handle_capture(Command::new),
-                tray::MenuCommand::CaptureWindow => self.handle_window_capture(),
-                tray::MenuCommand::OpenFolder => self.open_screenshots_folder(),
-                tray::MenuCommand::ToggleRecording => self.handle_recording_toggle(Command::new),
-                tray::MenuCommand::Settings => {
-                    #[cfg(windows)]
-                    settings_dialog::show_settings_dialog();
-                    #[cfg(not(windows))]
-                    settings::open_settings_dialog();
-                }
-                tray::MenuCommand::Exit => {
-                    event_loop.exit();
-                    return;
-                }
+        );
+        self.process_commands(event_loop, &mut commands);
+    }
+}
+
+impl<M: hotkeys::HotkeyRegistrar> RustShotApp<M> {
+    fn shutdown(&mut self, stop: fn(&mut child_process::ChildProcesses) -> Result<(), String>) {
+        if let Err(e) = stop(&mut self.children) {
+            error!("Failed to stop child processes: {e}");
+        }
+        self.save_worker.shutdown();
+    }
+
+    fn install_tray(&mut self, created: Result<tray_icon::TrayIcon, Box<dyn std::error::Error>>) {
+        match created {
+            Ok(tray) => {
+                info!("Tray icon created");
+                self._tray = Some(tray);
+            }
+            Err(e) => error!("Failed to create tray icon: {}", e),
+        }
+    }
+
+    fn process_commands(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        commands: &mut dyn Iterator<Item = tray::MenuCommand>,
+    ) {
+        for command in commands {
+            if !self.dispatch_command(
+                command,
+                Command::new,
+                settings::load_settings,
+                capture::capture_active_window_image,
+            ) {
+                event_loop.exit();
+                return;
             }
         }
         #[cfg(target_os = "linux")]
@@ -945,6 +1013,13 @@ impl ApplicationHandler for RustShotApp {
         let next_wake = self.next_settings_check;
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
+}
+
+/// Keep the display origin separate from the monitor-local physical crop.
+fn recording_target(
+    (screen, region): (screenshots::Screen, selection::Region),
+) -> ((i32, i32), selection::Region) {
+    ((screen.display_info.x, screen.display_info.y), region)
 }
 
 /// Show the recording selection overlay, then record while the tray owns the control pipe.
@@ -958,10 +1033,7 @@ fn run_select_record() {
         || child_process::RecordingStop::listen(std::io::stdin()),
         &settings,
         record::validate_recording_start,
-        || {
-            select_region_for_recording()
-                .map(|(screen, region)| ((screen.display_info.x, screen.display_info.y), region))
-        },
+        || select_region_for_recording().map(recording_target),
         RecordingSession::start_in_dir,
         RecordingSession::is_finished,
         RecordingSession::stop,
@@ -1024,12 +1096,10 @@ where
 
 /// Execute a single CLI capture and print the result path.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn run_cli(args: Args) {
-    let settings = settings::load_settings();
-    let format_explicit = cli_format_flag_present_in(std::env::args_os());
+fn run_cli(args: Args, settings: &settings::Settings, format_explicit: bool) -> ExitCode {
     match run_cli_with_capture_using_settings(
         args,
-        &settings,
+        settings,
         format_explicit,
         |output, format, screen| {
             capture::capture_screenshot_in_dir(output, format, screen, &settings.screenshots_dir)
@@ -1041,11 +1111,12 @@ fn run_cli(args: Args) {
         Ok(output) => {
             info!("{}", output);
             println!("{}", output);
+            ExitCode::SUCCESS
         }
         Err(e) => {
             error!("CLI error: {}", e);
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            ExitCode::FAILURE
         }
     }
 }
@@ -1069,38 +1140,44 @@ where
 /// Run the selection overlay and deliver the cropped image to its clipboard owner.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn run_selection() {
-    match run_selection_with_clipboard(selection::select_region, |cropped| {
-        #[cfg(target_os = "linux")]
-        if std::env::var_os(selection_clipboard::OUTPUT_ENV).is_some() {
-            return selection_clipboard::write_image(std::io::stdout().lock(), &cropped);
-        }
+    report_selection_result(run_selection_with_clipboard(
+        selection::select_region,
+        deliver_selection,
+    ));
+}
 
-        let mut clipboard =
-            Clipboard::new().map_err(|e| format!("Failed to access clipboard: {}", e))?;
-        #[cfg(target_os = "linux")]
-        {
-            use arboard::SetExtLinux;
-            let img_data = arboard::ImageData {
-                width: cropped.width() as usize,
-                height: cropped.height() as usize,
-                bytes: std::borrow::Cow::Owned(cropped.into_raw()),
-            };
-            clipboard
-                .set()
-                .wait()
-                .image(img_data)
-                .map_err(|e| format!("Failed to copy to clipboard: {e}"))?;
+fn report_selection_result(result: Result<(), String>) {
+    if let Err(error) = result {
+        if let Some(message) = selection_stderr_message(&error) {
+            report_child_process_error(&message);
         }
-        #[cfg(not(target_os = "linux"))]
-        rustshot::latency::copy_image_to_clipboard(&mut clipboard, cropped)?;
-        Ok(())
-    }) {
-        Ok(()) => {}
-        Err(error) => {
-            if let Some(message) = selection_stderr_message(&error) {
-                report_child_process_error(&message);
-            }
-        }
+    }
+}
+
+fn deliver_selection(cropped: image::RgbaImage) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(selection_clipboard::OUTPUT_ENV).is_some() {
+        return selection_clipboard::write_image(std::io::stdout().lock(), &cropped);
+    }
+
+    let mut clipboard = Clipboard::new().map_err(clipboard::access_error)?;
+    #[cfg(target_os = "linux")]
+    {
+        use arboard::SetExtLinux;
+        let img_data = arboard::ImageData {
+            width: cropped.width() as usize,
+            height: cropped.height() as usize,
+            bytes: std::borrow::Cow::Owned(cropped.into_raw()),
+        };
+        clipboard
+            .set()
+            .wait()
+            .image(img_data)
+            .map_err(|e| format!("Failed to copy to clipboard: {e}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rustshot::latency::copy_image_to_clipboard(&mut clipboard, cropped)
     }
 }
 
@@ -1179,9 +1256,8 @@ fn open_screenshots_folder_with_handlers<CreateDir, OpenDir>(
 #[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn open_screenshot_directory(path: &Path) {
-    if let Err(e) = folder::open_directory(path) {
-        error!("Failed to open screenshots directory: {e}");
-    }
+    folder::open_directory(path)
+        .unwrap_or_else(|e| error!("Failed to open screenshots directory: {e}"));
 }
 
 /// Program that shows a folder in the desktop file manager.
@@ -1204,12 +1280,13 @@ fn open_screenshot_directory(path: &Path) {
 }
 
 const fn default_log_level() -> log::LevelFilter {
-    #[cfg(debug_assertions)]
-    {
+    log_level_for(cfg!(debug_assertions))
+}
+
+const fn log_level_for(debug: bool) -> log::LevelFilter {
+    if debug {
         log::LevelFilter::Debug
-    }
-    #[cfg(not(debug_assertions))]
-    {
+    } else {
         log::LevelFilter::Info
     }
 }
@@ -1217,10 +1294,13 @@ const fn default_log_level() -> log::LevelFilter {
 /// Initialise file-based logging to `%APPDATA%/RustShot/rustshot.log`.
 /// Silently falls back to no logging on any failure.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn init_logging() {
+fn init_logging(path: &Path) {
     use simplelog::{Config, WriteLogger};
-    let path = settings::log_file_path();
-    if let Ok(file) = open_log_file(&path) {
+    // A configured logger cannot be replaced. Avoid opening a second log file.
+    if log::max_level() != log::LevelFilter::Off {
+        return;
+    }
+    if let Ok(file) = open_log_file(path) {
         let _ = WriteLogger::init(default_log_level(), Config::default(), file);
     }
 }
@@ -1234,8 +1314,24 @@ fn open_log_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn main() {
-    init_logging();
+fn main() -> ExitCode {
+    start_app(
+        &settings::log_file_path(),
+        std::env::args_os().collect(),
+        EventLoop::new,
+        settings::load_settings,
+        run_tray,
+    )
+}
+
+fn start_app(
+    log_path: &Path,
+    arguments: Vec<std::ffi::OsString>,
+    build_loop: fn() -> Result<EventLoop<()>, winit::error::EventLoopError>,
+    load: fn() -> settings::Settings,
+    launch: fn(EventLoop<()>, RustShotApp) -> ExitCode,
+) -> ExitCode {
+    init_logging(log_path);
     info!("RustShot v{} starting", env!("CARGO_PKG_VERSION"));
 
     // Ensure per-monitor DPI awareness on Windows so coordinates and captures match.
@@ -1254,43 +1350,50 @@ fn main() {
             std::env::var_os(settings_dialog::SETTINGS_DIALOG_ENV_VAR).as_deref(),
         ) {
             settings_dialog::show_settings_dialog_blocking();
-            return;
+            return ExitCode::SUCCESS;
         }
     }
 
-    let args = Args::parse();
-    let format_explicit = cli_format_flag_present_in(std::env::args_os());
+    let format_explicit = cli_format_flag_present_in(&arguments);
+    let args = Args::parse_from(arguments);
     debug!("CLI args: {:?}", args);
 
     match decide_app_mode_with_format_explicit(&args, format_explicit) {
         cli::AppMode::SelectRecord => run_select_record(),
         cli::AppMode::Selection => run_selection(),
-        cli::AppMode::Cli => run_cli(args),
+        cli::AppMode::Cli => return run_cli(args, &load(), format_explicit),
         cli::AppMode::Tray => {
             #[cfg(target_os = "linux")]
             if let Err(e) = linux_desktop::initialize() {
                 error!("Tray startup error: {e}");
                 eprintln!("Error: {e}");
-                std::process::exit(1);
+                return ExitCode::FAILURE;
             }
-            #[cfg(windows)]
-            sync_autorun(settings::load_settings().auto_start);
-
-            let event_loop = EventLoop::new().expect("Failed to create event loop");
-            event_loop.set_control_flow(ControlFlow::Wait);
-
-            let mut app = match RustShotApp::new() {
-                Ok(app) => app,
+            let event_loop = build_loop().expect("Failed to create event loop");
+            let app = RustShotApp::new(|| {
+                let settings = load();
+                #[cfg(windows)]
+                sync_autorun(settings.auto_start);
+                settings
+            });
+            return match app {
+                Ok(app) => launch(event_loop, app),
                 Err(e) => {
-                    error!("Tray startup error: {}", e);
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
+                    error!("Tray startup error: {e}");
+                    eprintln!("Error: {e}");
+                    ExitCode::FAILURE
                 }
             };
-            info!("Entering event loop");
-            event_loop.run_app(&mut app).expect("Event loop error");
         }
     }
+    ExitCode::SUCCESS
+}
+
+fn run_tray(event_loop: EventLoop<()>, mut app: impl ApplicationHandler) -> ExitCode {
+    event_loop.set_control_flow(ControlFlow::Wait);
+    info!("Entering event loop");
+    event_loop.run_app(&mut app).expect("Event loop error");
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -1355,6 +1458,502 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    #[derive(Default)]
+    struct TestRegistrar {
+        registered: Cell<usize>,
+    }
+
+    impl hotkeys::HotkeyRegistrar for TestRegistrar {
+        fn register(&self, _: HotKey) -> Result<(), String> {
+            self.registered.set(self.registered.get() + 1);
+            Ok(())
+        }
+
+        fn unregister(&self, _: HotKey) -> Result<(), String> {
+            self.registered.set(self.registered.get() - 1);
+            Ok(())
+        }
+    }
+
+    fn test_tray() -> RustShotApp<TestRegistrar> {
+        RustShotApp::with_hotkeys(
+            Ok(TestRegistrar::default()),
+            PathBuf::new(),
+            settings::Settings::default,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tray_manager_failure_skips_settings_and_registration() {
+        let loads = Cell::new(0);
+        for fail in [true, false] {
+            let manager = if fail {
+                Err(global_hotkey::Error::from(io::Error::other("no desktop")))
+            } else {
+                Ok(TestRegistrar::default())
+            };
+            let result = RustShotApp::with_hotkeys(manager, PathBuf::new(), || {
+                loads.set(loads.get() + 1);
+                settings::Settings::default()
+            });
+            if fail {
+                assert_eq!(
+                    result.err().unwrap(),
+                    "Failed to create hotkey manager: no desktop"
+                );
+                assert_eq!(loads.get(), 0);
+            } else {
+                assert_eq!(result.unwrap().hotkey_manager.registered.get(), 3);
+                assert_eq!(loads.get(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn tray_polls_only_when_due_and_reloads_only_changed_files() {
+        use std::time::Duration;
+
+        let mut app = test_tray();
+        let first = app.next_settings_check;
+        let now = first - Duration::from_millis(1);
+        let reads = Cell::new(0);
+        let loads = Cell::new(0);
+        let saves = Cell::new(0);
+        let invalid = Cell::new(false);
+        let stamp = Cell::new(None);
+        let poll = |app: &mut RustShotApp<TestRegistrar>, now| {
+            app.poll_hotkeys(
+                now,
+                |_| {
+                    reads.set(reads.get() + 1);
+                    stamp.get()
+                },
+                |_| {
+                    loads.set(loads.get() + 1);
+                    let mut settings = settings::Settings::default();
+                    settings.hotkeys.screenshot = if invalid.get() {
+                        settings.hotkeys.record.clone()
+                    } else {
+                        "Ctrl+Shift+S".into()
+                    };
+                    settings
+                },
+                |_, restored| {
+                    saves.set(saves.get() + 1);
+                    assert_eq!(restored.hotkeys.screenshot, "Ctrl+Shift+S");
+                    if saves.get() == 1 {
+                        Ok(())
+                    } else {
+                        Err("read only".into())
+                    }
+                },
+            )
+        };
+        assert_eq!(poll(&mut app, now), None);
+        assert_eq!((reads.get(), loads.get()), (0, 0));
+        assert_eq!(app.next_settings_check, first);
+        assert_eq!(poll(&mut app, first), None);
+        assert_eq!(app.next_settings_check, first + Duration::from_millis(500));
+        assert_eq!((reads.get(), loads.get()), (1, 0));
+        for len in [4, 4, 9] {
+            stamp.set(Some(FileStamp {
+                modified: None,
+                len,
+            }));
+            let due = app.next_settings_check;
+            assert_eq!(poll(&mut app, due), None);
+            assert_eq!(app.settings_stamp, stamp.get());
+        }
+        assert_eq!((reads.get(), loads.get()), (4, 2));
+        assert_eq!(saves.get(), 0);
+        invalid.set(true);
+        for (len, message) in [(12, "restored"), (13, "read only")] {
+            stamp.set(Some(FileStamp {
+                modified: None,
+                len,
+            }));
+            let due = app.next_settings_check;
+            assert!(poll(&mut app, due).unwrap().contains(message));
+        }
+        assert_eq!(saves.get(), 2);
+        assert_eq!(app.hotkeys.bindings().screenshot, "Ctrl+Shift+S");
+        assert_eq!(app.hotkey_manager.registered.get(), 3);
+    }
+
+    #[test]
+    fn tray_rollback_keeps_unrelated_edits_and_reports_write_failure() {
+        let mut app = test_tray();
+        let original = app.hotkeys.bindings().clone();
+        let stamp = Cell::new(None);
+        let mut invalid = settings::Settings {
+            recording_fps: 25,
+            ..Default::default()
+        };
+        invalid.hotkeys.screenshot = invalid.hotkeys.record.clone();
+        for can_write in [true, false] {
+            stamp.set(Some(FileStamp {
+                modified: None,
+                len: 8,
+            }));
+            let message = app
+                .poll_hotkeys(
+                    app.next_settings_check,
+                    |_| stamp.get(),
+                    |_| invalid.clone(),
+                    |_, restored| {
+                        assert_eq!(restored.hotkeys, original);
+                        assert_eq!(restored.recording_fps, 25);
+                        if can_write {
+                            stamp.set(Some(FileStamp {
+                                modified: None,
+                                len: 9,
+                            }));
+                            Ok(())
+                        } else {
+                            Err("access denied".into())
+                        }
+                    },
+                )
+                .unwrap();
+            let expected = if can_write {
+                "previous shortcuts were restored"
+            } else {
+                "Could not restore Settings: access denied"
+            };
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(app.settings_stamp, stamp.get());
+            assert_eq!(app.hotkeys.bindings(), &original);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn child_mode() -> Option<String> {
+        std::env::var_os("RUSTSHOT_CHILD_TEST")?;
+        std::env::args().skip_while(|a| a != "--").nth(1)
+    }
+
+    #[cfg(windows)]
+    fn child_command(exe: PathBuf) -> Command {
+        use std::os::windows::process::CommandExt;
+
+        let current = std::thread::current();
+        let name = current.name().expect("named test thread");
+        let mut child = Command::new(exe);
+        child
+            .args(["--exact", name, "--nocapture", "--"])
+            .env("RUSTSHOT_CHILD_TEST", "1")
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::piped());
+        child
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shortcut_errors_log_and_dismiss_the_warning() {
+        crate::windows_test::on_hidden_desktop(|| {
+            let mut app = test_tray();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            app.settings_file.clone_from(&path);
+            let mut saved = settings::Settings::default();
+            saved.hotkeys.screenshot = saved.hotkeys.record.clone();
+            settings::save_settings_to(&path, &saved).unwrap();
+            let logged = collect_test_log(|| {
+                crate::windows_test::cancel_modal(|| {
+                    app.next_settings_check = std::time::Instant::now();
+                    app.refresh_hotkeys();
+                });
+            });
+            assert!(
+                logged.contains("previous shortcuts were restored"),
+                "{logged}"
+            );
+            assert_eq!(
+                settings::load_settings_from(&path).hotkeys,
+                *app.hotkeys.bindings()
+            );
+            assert_eq!(app.settings_stamp, file_stamp(&path));
+            app.next_settings_check = std::time::Instant::now();
+            app.refresh_hotkeys();
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_child_enters_main_before_parsing_arguments() {
+        if child_mode().is_none() {
+            run_startup_child("--settings-child");
+            return;
+        }
+        crate::windows_test::desktop::on_hidden_desktop(|| {
+            let log = collect_test_log(|| {
+                // SAFETY: Quit only this hidden desktop thread's dialog loop.
+                unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
+                assert_eq!(main(), ExitCode::SUCCESS);
+            });
+            assert!(log.contains("starting"), "{log}");
+        });
+    }
+
+    #[cfg(windows)]
+    pub(super) fn run_startup_child(mode: &str) -> std::process::Output {
+        use std::time::Duration;
+        let mut command = child_command(std::env::current_exe().unwrap());
+        if mode == "--settings-child" {
+            command.env(settings_dialog::SETTINGS_DIALOG_ENV_VAR, "1");
+        } else {
+            command.env_remove(settings_dialog::SETTINGS_DIALOG_ENV_VAR);
+        }
+        let mut child = command
+            .arg(mode)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        crate::windows_test::wait_for_exit(&mut child, Duration::from_secs(30)).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{mode}: {output:?}");
+        output
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_startup_passes_the_registered_bindings_to_the_event_loop() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        fn load() -> settings::Settings {
+            settings::Settings {
+                auto_start: false,
+                hotkeys: hotkeys::HotkeyBindings {
+                    screenshot: "Ctrl+Alt+Shift+F7".into(),
+                    window: "Ctrl+Alt+Shift+F8".into(),
+                    record: "Ctrl+Alt+Shift+F9".into(),
+                },
+                ..Default::default()
+            }
+        }
+
+        crate::windows_test::on_hidden_desktop(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let status = start_app(
+                &dir.path().join("startup.log"),
+                vec!["RustShot".into()],
+                || EventLoop::builder().with_any_thread(true).build(),
+                load,
+                |_, app| {
+                    assert_eq!(app.hotkeys.keys(), load().hotkeys.parse().unwrap());
+                    assert_eq!(app.settings_stamp, file_stamp(&app.settings_file));
+                    ExitCode::SUCCESS
+                },
+            );
+            assert_eq!(status, ExitCode::SUCCESS);
+        });
+    }
+
+    #[cfg(windows)]
+    fn assert_cli_output(output: &std::process::Output, expected: Result<String, String>) {
+        let (stream, text) = match expected {
+            Ok(message) => (&output.stdout, message),
+            Err(error) => (&output.stderr, error),
+        };
+        assert!(
+            String::from_utf8_lossy(stream).contains(&text),
+            "{output:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_routes_cli_commands_and_reports_overlay_errors() {
+        if let Some(mode) = child_mode() {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+
+            let temp = tempfile::tempdir().unwrap();
+            let log = temp.path().join("startup.log");
+            let mut args = vec![std::ffi::OsString::from("RustShot"), mode.clone().into()];
+            let mut load: fn() -> settings::Settings = settings::Settings::default;
+            // Both overlay entry points must report a pre-existing event loop
+            // without opening another window or waiting for user input.
+            let _event_loop = matches!(mode.as_str(), "--select" | "--select-record")
+                .then(|| EventLoop::builder().with_any_thread(true).build().unwrap());
+            let expected = match mode.as_str() {
+                "--invalid-shortcuts" => {
+                    args.pop();
+                    load = || {
+                        let mut settings = settings::Settings {
+                            auto_start: false,
+                            ..Default::default()
+                        };
+                        settings.hotkeys.screenshot = "Ctrl+UnknownShortcut".into();
+                        settings
+                    };
+                    ExitCode::FAILURE
+                }
+                "--screen" => {
+                    args.push(usize::MAX.to_string().into());
+                    ExitCode::FAILURE
+                }
+                "--window" => {
+                    let directory = temp.path().join("existing.png");
+                    std::fs::create_dir(&directory).unwrap();
+                    args.push("--output".into());
+                    args.push(directory.into_os_string());
+                    ExitCode::FAILURE
+                }
+                "--list" if capture::list_screens_checked().is_err() => ExitCode::FAILURE,
+                other => {
+                    assert!(matches!(other, "--list" | "--select" | "--select-record"));
+                    ExitCode::SUCCESS
+                }
+            };
+            let build_loop = || EventLoop::builder().with_any_thread(true).build();
+            assert_eq!(start_app(&log, args, build_loop, load, run_tray), expected);
+            log::logger().flush();
+            assert!(std::fs::read_to_string(log).unwrap().contains("starting"));
+            return;
+        }
+        let tray = run_startup_child("--invalid-shortcuts");
+        let error = String::from_utf8_lossy(&tray.stderr);
+        assert!(
+            error.contains("Error:") && error.contains("Screenshot"),
+            "{error}"
+        );
+        let list = run_startup_child("--list");
+        assert_cli_output(
+            &list,
+            capture::list_screens_checked().map(format_screen_list_output),
+        );
+        let invalid = run_startup_child("--screen");
+        let error = String::from_utf8_lossy(&invalid.stderr);
+        let out_of_range = format!("Error: Screen index {} is out of range", usize::MAX);
+        let expected = [
+            out_of_range.as_str(),
+            "Error: No screens detected",
+            "Error: Failed to get screens",
+        ];
+        assert!(
+            expected.iter().any(|message| error.contains(message)),
+            "{error}"
+        );
+        assert_cli_output(&run_startup_child("--window"), Err("Error:".into()));
+        for mode in ["--select", "--select-record"] {
+            let output = run_startup_child(mode);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("Failed to create event loop:"),
+                "{mode}: {error}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn run_test_command(
+        app: &mut RustShotApp<TestRegistrar>,
+        command: tray::MenuCommand,
+        dir: &Path,
+    ) -> bool {
+        app.dispatch_command(
+            command,
+            child_command,
+            || settings::Settings {
+                screenshots_dir: dir.to_owned(),
+                ..Default::default()
+            },
+            || {
+                Ok(image::RgbaImage::from_pixel(
+                    2,
+                    1,
+                    image::Rgba([4, 3, 2, 255]),
+                ))
+            },
+        )
+    }
+
+    #[cfg(windows)]
+    pub(super) fn dispatch_settings() {
+        let mut app = test_tray();
+        assert!(run_test_command(
+            &mut app,
+            tray::MenuCommand::Settings,
+            Path::new("")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_dispatch_saves_the_window_after_clipboard_contention_and_stops_on_exit() {
+        use tray::MenuCommand::*;
+
+        clipboard::with_busy_clipboard(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let shot = image::RgbaImage::from_pixel(2, 1, image::Rgba([4, 3, 2, 255]));
+            let mut app = test_tray();
+            assert!(run_test_command(&mut app, CaptureWindow, temp.path()));
+            assert!(app.clipboard.is_some());
+            app.save_worker.shutdown();
+            let file = std::fs::read_dir(temp.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(image::open(&file).unwrap().to_rgba8(), shot);
+            // A regular file cannot be used as a directory or passed to the shell.
+            assert!(run_test_command(&mut app, OpenFolder, &file.join("child")));
+            assert!(!run_test_command(&mut app, Exit, temp.path()));
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_passes_child_modes_and_closes_the_recording_pipe() {
+        use std::io::Read;
+
+        if let Some(mode) = child_mode() {
+            if mode == "--select-record" {
+                let mut control = Vec::new();
+                io::stdin().read_to_end(&mut control).unwrap();
+                assert!(control.is_empty(), "the parent should send EOF");
+            }
+            println!("completed {mode}");
+            return;
+        }
+
+        let mut app = test_tray();
+        let dir = tempfile::tempdir().unwrap();
+        let run = |app: &mut RustShotApp<TestRegistrar>, command| {
+            run_test_command(app, command, dir.path())
+        };
+        assert!(run(&mut app, tray::MenuCommand::Capture));
+        let first = app.children.selection.as_mut().unwrap();
+        assert!(
+            crate::windows_test::wait_for_exit(first, std::time::Duration::from_secs(5))
+                .unwrap()
+                .success()
+        );
+        assert!(run(&mut app, tray::MenuCommand::Capture));
+        let selected = app
+            .children
+            .selection
+            .take()
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(selected.status.success());
+        assert!(String::from_utf8_lossy(&selected.stdout).contains("completed --select\n"));
+
+        assert!(run(&mut app, tray::MenuCommand::ToggleRecording));
+        let child = app.children.recording.as_mut().unwrap();
+        assert!(child.stdin.is_some());
+        let mut output = child.stdout.take().unwrap();
+        assert!(run(&mut app, tray::MenuCommand::ToggleRecording));
+        assert!(app.children.recording.is_none());
+        let mut result = String::new();
+        output.read_to_string(&mut result).unwrap();
+        assert!(result.contains("completed --select-record"), "{result}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn tray_receives_pixels_from_the_selection_child_pipe() {
@@ -1362,7 +1961,7 @@ mod tests {
             return;
         }
 
-        let mut app = RustShotApp::new().unwrap();
+        let mut app = RustShotApp::new(settings::load_settings).unwrap();
         app.handle_capture(|_| {
             // The final argument becomes $0 for sh -c. Emit one RGBA pixel.
             let mut child = Command::new("sh");
@@ -1396,7 +1995,7 @@ mod tests {
             return;
         }
 
-        let mut app = RustShotApp::new().unwrap();
+        let mut app = RustShotApp::new(settings::load_settings).unwrap();
         let recorder = |_| {
             let mut child = Command::new("sh");
             child
@@ -1415,51 +2014,108 @@ mod tests {
         assert_eq!(output.next().unwrap().unwrap(), "stopped");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn tray_polls_on_a_deadline_and_drains_window_saves_on_exit() {
-        use std::time::{Duration, Instant};
-        use winit::platform::pump_events::EventLoopExtPumpEvents;
-
-        if !desktop_test::run_on_private_display() {
-            return;
+        #[cfg(windows)]
+        crate::windows_test::on_hidden_desktop(check_tray_deadline);
+        #[cfg(target_os = "linux")]
+        if desktop_test::run_on_private_display() {
+            check_tray_deadline();
         }
+    }
 
-        // Borrow the active loop for one tick, without installing a tray icon.
-        struct Tick<'a>(&'a mut RustShotApp);
-        impl ApplicationHandler for Tick<'_> {
+    #[cfg(any(target_os = "linux", windows))]
+    fn check_tray_deadline() {
+        use std::time::{Duration, Instant};
+
+        // Drive one real tick and terminate the loop through the menu path.
+        struct Tick<'a, M>(&'a mut RustShotApp<M>);
+        impl<M: hotkeys::HotkeyRegistrar> ApplicationHandler for Tick<'_, M> {
             fn resumed(&mut self, active: &ActiveEventLoop) {
+                #[cfg(windows)]
+                {
+                    self.0.resumed(active);
+                    let id = self.0._tray.as_ref().map(|tray| tray.id().clone());
+                    self.0.resumed(active);
+                    assert_eq!(self.0._tray.as_ref().map(|tray| tray.id().clone()), id);
+                }
+                self.window_event(active, WindowId::dummy(), WindowEvent::Focused(false));
+                assert!(!active.exiting());
+                #[cfg(target_os = "linux")]
                 let delay = Duration::from_millis(40);
+                #[cfg(target_os = "linux")]
                 let earliest = Instant::now() + delay;
                 self.0.about_to_wait(active);
+                #[cfg(target_os = "linux")]
                 let latest = Instant::now() + delay;
-                let ControlFlow::WaitUntil(wake) = active.control_flow() else {
-                    panic!("tray must schedule another poll");
-                };
-                assert!((earliest..=latest).contains(&wake));
+                #[cfg(target_os = "linux")]
+                assert!(
+                    matches!(active.control_flow(), ControlFlow::WaitUntil(wake) if (earliest..=latest).contains(&wake))
+                );
+                #[cfg(windows)]
+                assert_eq!(
+                    active.control_flow(),
+                    ControlFlow::WaitUntil(self.0.next_settings_check)
+                );
+                let mut commands = [
+                    #[cfg(windows)]
+                    tray::MenuCommand::Settings,
+                    tray::MenuCommand::Exit,
+                    tray::MenuCommand::OpenFolder,
+                ]
+                .into_iter();
+                self.0.process_commands(active, &mut commands);
+                assert!(active.exiting());
+                assert_eq!(commands.next(), Some(tray::MenuCommand::OpenFolder));
+            }
+
+            fn exiting(&mut self, active: &ActiveEventLoop) {
                 self.0.exiting(active);
             }
 
-            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+            fn window_event(&mut self, active: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+                self.0.window_event(active, id, event);
+            }
         }
 
-        init_logging();
-        let mut event_loop = linux_desktop::test_event_loop();
-        let mut app = RustShotApp::new().unwrap();
-        app.handle_window_capture();
-        assert!(app.save_worker.sender.is_none());
-        log::logger().flush();
-        let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
-        assert!(
-            log.contains(
-                "Window capture error: Active window capture is only supported on Windows"
-            ),
-            "{log}"
-        );
+        #[cfg(target_os = "linux")]
+        let (event_loop, mut app) = {
+            init_logging(&settings::log_file_path());
+            let event_loop = linux_desktop::test_event_loop();
+            let mut app = RustShotApp::new(settings::load_settings).unwrap();
+            app.handle_window_capture(
+                settings::load_settings(),
+                capture::capture_active_window_image,
+            );
+            assert!(app.save_worker.sender.is_none());
+            log::logger().flush();
+            let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
+            assert!(
+                log.contains(
+                    "Window capture error: Active window capture is only supported on Windows"
+                ),
+                "{log}"
+            );
+            (event_loop, app)
+        };
+        #[cfg(windows)]
+        let (event_loop, mut app) = {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+            let mut app = test_tray();
+            app.next_settings_check = Instant::now() + Duration::from_secs(60);
+            (event_loop, app)
+        };
 
         let (done, saved) = std::sync::mpsc::channel();
         assert!(app.save_worker.enqueue(move || done.send(()).unwrap()));
-        event_loop.pump_app_events(Some(Duration::ZERO), &mut Tick(&mut app));
+        #[cfg(windows)]
+        let status =
+            settings_dialog::tests::with_open_dialog(|| run_tray(event_loop, Tick(&mut app)));
+        #[cfg(target_os = "linux")]
+        let status = run_tray(event_loop, Tick(&mut app));
+        assert_eq!(status, ExitCode::SUCCESS);
         assert!(app.save_worker.sender.is_none() && app.save_worker.join.is_none());
         assert_eq!(saved.try_recv(), Ok(()));
     }
@@ -1471,8 +2127,8 @@ mod tests {
             return;
         }
 
-        init_logging();
-        let mut app = RustShotApp::new().unwrap();
+        init_logging(&settings::log_file_path());
+        let mut app = RustShotApp::new(settings::load_settings).unwrap();
         let mut saved = settings::load_settings();
         app.refresh_hotkeys();
         let previous_keys = app.hotkeys.keys();
@@ -1826,6 +2482,13 @@ mod tests {
         }
     }
 
+    fn selection_failure(error: &str) -> Result<(), String> {
+        let copied = Cell::new(None);
+        let result = run_selection_with_clipboard(|| Err(error.to_owned()), clipboard_spy(&copied));
+        assert_eq!(copied.get(), None);
+        result
+    }
+
     #[test]
     fn run_selection_with_clipboard_copies_image() {
         let copied = Cell::new(None);
@@ -1836,14 +2499,13 @@ mod tests {
 
     #[test]
     fn run_selection_with_clipboard_returns_cancelled_error() {
-        let result =
-            run_selection_with_clipboard(|| Err("Selection cancelled".to_string()), |_| Ok(()));
+        let result = selection_failure("Selection cancelled");
         assert_eq!(result, Err("Selection cancelled".to_string()));
     }
 
     #[test]
     fn run_selection_with_clipboard_wraps_non_cancelled_errors() {
-        let result = run_selection_with_clipboard(|| Err("boom".to_string()), |_| Ok(()));
+        let result = selection_failure("boom");
         assert_eq!(result, Err("Selection error: boom".to_string()));
     }
 
@@ -2173,6 +2835,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn autorun_subkey_points_to_run_key() {
+        assert_eq!(autorun_key(None), AUTORUN_SUBKEY);
+        assert_eq!(autorun_key(Some(17)), "Software\\RustShotTestAutorun_17");
         assert!(AUTORUN_SUBKEY.contains("Run"));
         assert!(AUTORUN_SUBKEY.starts_with("Software\\"));
     }
@@ -2575,22 +3239,21 @@ mod tests {
         ]));
     }
 
-    #[test]
-    fn sync_autorun_with_handlers_disables_when_auto_start_is_false() {
+    fn autorun_calls(enabled: bool) -> (bool, bool) {
         let set_called = Cell::new(false);
         let remove_called = Cell::new(false);
-        sync_autorun_with_handlers(false, || set_called.set(true), || remove_called.set(true));
-        assert!(!set_called.get());
-        assert!(remove_called.get());
+        sync_autorun_with_handlers(enabled, || set_called.set(true), || remove_called.set(true));
+        (set_called.get(), remove_called.get())
+    }
+
+    #[test]
+    fn sync_autorun_with_handlers_disables_when_auto_start_is_false() {
+        assert_eq!(autorun_calls(false), (false, true));
     }
 
     #[test]
     fn sync_autorun_with_handlers_enables_when_auto_start_is_true() {
-        let set_called = Cell::new(false);
-        let remove_called = Cell::new(false);
-        sync_autorun_with_handlers(true, || set_called.set(true), || remove_called.set(true));
-        assert!(set_called.get());
-        assert!(!remove_called.get());
+        assert_eq!(autorun_calls(true), (true, false));
     }
 
     // --- decide_app_mode additional tests ---
@@ -2762,7 +3425,7 @@ mod tests {
 
     #[test]
     fn run_selection_with_clipboard_selection_error_is_wrapped() {
-        let result = run_selection_with_clipboard(|| Err("network error".to_string()), |_| Ok(()));
+        let result = selection_failure("network error");
         assert_eq!(result, Err("Selection error: network error".to_string()));
     }
 
@@ -2901,7 +3564,7 @@ mod tests {
 
     #[test]
     fn run_selection_with_clipboard_error_contains_selection_error_prefix() {
-        let result = run_selection_with_clipboard(|| Err("something bad".to_string()), |_| Ok(()));
+        let result = selection_failure("something bad");
         let err = result.unwrap_err();
         assert!(err.starts_with("Selection error:"));
         assert!(err.contains("something bad"));
@@ -3520,8 +4183,7 @@ mod tests {
 
     #[test]
     fn run_selection_with_clipboard_selection_error_wraps_message() {
-        let result =
-            run_selection_with_clipboard(|| Err("X11 not available".to_string()), |_| Ok(()));
+        let result = selection_failure("X11 not available");
         assert_eq!(result.unwrap_err(), "Selection error: X11 not available");
     }
 
@@ -4043,30 +4705,22 @@ mod tests {
 
     #[test]
     fn sync_autorun_with_handlers_calls_enable_when_true() {
-        let called = Cell::new(false);
-        sync_autorun_with_handlers(true, || called.set(true), || {});
-        assert!(called.get());
+        assert!(autorun_calls(true).0);
     }
 
     #[test]
     fn sync_autorun_with_handlers_calls_disable_when_false() {
-        let called = Cell::new(false);
-        sync_autorun_with_handlers(false, || {}, || called.set(true));
-        assert!(called.get());
+        assert!(autorun_calls(false).1);
     }
 
     #[test]
     fn sync_autorun_with_handlers_does_not_call_disable_when_true() {
-        let called = Cell::new(false);
-        sync_autorun_with_handlers(true, || {}, || called.set(true));
-        assert!(!called.get());
+        assert!(!autorun_calls(true).1);
     }
 
     #[test]
     fn sync_autorun_with_handlers_does_not_call_enable_when_false() {
-        let called = Cell::new(false);
-        sync_autorun_with_handlers(false, || called.set(true), || {});
-        assert!(!called.get());
+        assert!(!autorun_calls(false).0);
     }
 
     // -------------------------------------------------------------------------
@@ -4675,11 +5329,70 @@ mod tests {
         assert_eq!((enable_count.get(), disable_count.get()), (1, 1));
     }
 
+    // The global logger can only be installed once, so each log assertion
+    // runs in its own process with a private file.
+    fn run_log_test() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            desktop_test::run_in_session("tty")
+        }
+        #[cfg(windows)]
+        if child_mode().is_none() {
+            run_startup_child("--log");
+            return false;
+        }
+        #[cfg(not(target_os = "linux"))]
+        true
+    }
+
+    fn collect_test_log(action: impl FnOnce()) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rustshot.log");
+        init_logging(dir.path()); // An invalid destination must not prevent a later retry.
+        init_logging(&path);
+        action();
+        log::logger().flush();
+        std::fs::read_to_string(path).unwrap()
+    }
+
     #[test]
     fn test_logging_error_reporting_and_invalid_directory_open() {
-        init_logging();
-        report_child_process_error("coverage child error test");
-        open_screenshot_directory(Path::new("C:\\invalid\0directory"));
+        if !run_log_test() {
+            return;
+        }
+        let logged = collect_test_log(|| {
+            report_child_process_error("child failed to save");
+            report_selection_result(Ok(()));
+            report_selection_result(Err("Selection cancelled".into()));
+            report_selection_result(Err("Selection error: missing screen".into()));
+            open_screenshot_directory(Path::new("C:\\invalid\0directory"));
+            let mut app = test_tray();
+            app.install_tray(Err(io::Error::other("no tray service").into()));
+            assert!(app._tray.is_none());
+            let (done, saved) = std::sync::mpsc::channel();
+            assert!(app.save_worker.enqueue(move || done.send(()).unwrap()));
+            app.shutdown(|_| Err("access denied".into()));
+            assert_eq!(saved.try_recv(), Ok(()));
+        });
+        assert!(logged.contains("child failed to save"), "{logged}");
+        assert!(
+            logged.contains("Selection error: missing screen"),
+            "{logged}"
+        );
+        assert!(!logged.contains("Selection cancelled"), "{logged}");
+        assert!(
+            logged.contains("Failed to create tray icon: no tray service"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("Failed to stop child processes: access denied"),
+            "{logged}"
+        );
+        #[cfg(windows)]
+        assert!(
+            logged.contains("Directory path contains a NUL character"),
+            "{logged}"
+        );
     }
 
     #[cfg(windows)]
@@ -4715,9 +5428,9 @@ mod tests {
         };
         setup_autorun_in_key(key, AUTORUN_VALUE, Err(io::ErrorKind::NotFound.into()));
         let missing = read().0;
-        setup_autorun();
+        sync_autorun(true);
         let written = read();
-        remove_autorun();
+        sync_autorun(false);
         let removed = read().0;
         // SAFETY: Only delete the process-specific test key.
         unsafe {
@@ -4727,6 +5440,42 @@ mod tests {
         let expected = format!("\"{}\"", std::env::current_exe().unwrap().display());
         assert_eq!(written, (ERROR_SUCCESS, settings::wide(&expected)));
         assert_eq!(removed, ERROR_FILE_NOT_FOUND);
+    }
+
+    fn disconnected_worker() -> SaveWorker {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<SaveJob>(1);
+        drop(receiver);
+        SaveWorker {
+            sender: Some(sender),
+            join: None,
+        }
+    }
+
+    #[test]
+    fn active_window_capture_still_copies_when_worker_has_disconnected() {
+        let mut worker = disconnected_worker();
+        let mut copied = Vec::new();
+        let (report, saved) = std::sync::mpsc::channel();
+        for (width, expected) in [(1, false), (2, true)] {
+            let report = report.clone();
+            let accepted = handle_window_capture_with(
+                &mut worker,
+                settings::Settings::default(),
+                || Ok(image::RgbaImage::new(width, 1)),
+                |image| {
+                    copied.push(image.width());
+                    Ok(())
+                },
+                move |image, _, _| {
+                    report.send(image.width()).unwrap();
+                    Ok(PathBuf::from("window.png"))
+                },
+            );
+            assert_eq!(accepted, expected);
+            worker.shutdown();
+        }
+        assert_eq!(copied, [1, 2]);
+        assert_eq!(saved.try_iter().collect::<Vec<_>>(), [2]);
     }
 
     #[test]
@@ -4743,8 +5492,14 @@ mod tests {
             image::RgbaImage::from_raw(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
         let expected_for_save = expected.clone();
         let caller = std::thread::current().id();
-        let worker = handle_window_capture_with(
-            settings::Settings::default(),
+        let mut worker = SaveWorker::default();
+        let accepted = handle_window_capture_with(
+            &mut worker,
+            settings::Settings {
+                screenshots_dir: "my captures".into(),
+                default_format: "jpg".into(),
+                ..Default::default()
+            },
             || Ok(expected.clone()),
             |image| {
                 assert_eq!(std::thread::current().id(), caller);
@@ -4752,16 +5507,19 @@ mod tests {
                 copied.store(true, Ordering::SeqCst);
                 Ok(())
             },
-            move |image, _, _| {
+            move |image, format, directory| {
+                assert_ne!(std::thread::current().id(), caller);
+                assert!(matches!(format, capture::Format::Jpg));
+                assert_eq!(directory, Path::new("my captures"));
                 assert!(copied_for_save.load(Ordering::SeqCst));
                 assert_eq!(image, &expected_for_save);
                 saved_copy.store(true, Ordering::SeqCst);
-                Ok(PathBuf::from("window.png"))
+                Ok(directory.join("window.jpg"))
             },
-        )
-        .unwrap();
+        );
+        assert!(accepted);
         let copied_before_return = copied.load(Ordering::SeqCst);
-        worker.join().unwrap();
+        worker.shutdown();
         assert!(
             copied_before_return,
             "Alt+PrintScreen must copy without waiting for disk encoding"
@@ -4772,7 +5530,9 @@ mod tests {
     #[test]
     fn active_window_capture_keeps_clipboard_image_when_saving_fails() {
         let copied = Cell::new(false);
-        handle_window_capture_with(
+        let mut worker = SaveWorker::default();
+        let accepted = handle_window_capture_with(
+            &mut worker,
             settings::Settings::default(),
             || Ok(image::RgbaImage::new(1, 1)),
             |_| {
@@ -4780,10 +5540,9 @@ mod tests {
                 Ok(())
             },
             |_, _, _| Err("disk full".into()),
-        )
-        .unwrap()
-        .join()
-        .unwrap();
+        );
+        assert!(accepted);
+        worker.shutdown();
         assert!(copied.get());
     }
 
@@ -4796,7 +5555,9 @@ mod tests {
         let copied = Cell::new(false);
         let saved = Arc::new(AtomicBool::new(false));
         let saved_copy = saved.clone();
-        handle_window_capture_with(
+        let mut worker = SaveWorker::default();
+        let accepted = handle_window_capture_with(
+            &mut worker,
             settings::Settings::default(),
             || Ok(image::RgbaImage::new(1, 1)),
             |_| {
@@ -4807,10 +5568,9 @@ mod tests {
                 saved_copy.store(true, Ordering::SeqCst);
                 Ok(PathBuf::from("saved.png"))
             },
-        )
-        .unwrap()
-        .join()
-        .unwrap();
+        );
+        assert!(accepted);
+        worker.shutdown();
         assert!(copied.get());
         assert!(saved.load(Ordering::SeqCst));
     }
@@ -4824,7 +5584,9 @@ mod tests {
         ] {
             let copied = Cell::new(false);
             let (sender, saved) = std::sync::mpsc::channel();
-            let handle = handle_window_capture_with(
+            let mut worker = SaveWorker::default();
+            let accepted = handle_window_capture_with(
+                &mut worker,
                 settings::Settings::default(),
                 || {
                     capture_ok
@@ -4846,10 +5608,8 @@ mod tests {
                 },
             );
             assert_eq!(copied.get(), capture_ok);
-            assert_eq!(handle.is_some(), capture_ok);
-            if let Some(worker) = handle {
-                worker.join().unwrap();
-            }
+            assert_eq!(accepted, capture_ok);
+            worker.shutdown();
             assert_eq!(saved.try_recv().ok(), capture_ok.then_some((2, 2)));
         }
     }
@@ -4859,17 +5619,13 @@ mod tests {
         check_window_capture_outcomes();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn window_capture_logs_clipboard_errors_and_disk_failures_separately() {
-        if !desktop_test::run_in_session("tty") {
+        if !run_log_test() {
             return;
         }
-
-        init_logging();
-        check_window_capture_outcomes();
-        log::logger().flush();
-        let log = std::fs::read_to_string(settings::log_file_path()).unwrap();
+        let log = collect_test_log(check_window_capture_outcomes);
         assert!(
             log.contains("Window clipboard error: clipboard is locked"),
             "{log}"
@@ -4992,9 +5748,66 @@ mod tests {
         }
     }
 
+    // The test monitor uses a null Windows handle. No device is opened.
+    #[cfg(windows)]
+    #[test]
+    fn recording_target_preserves_monitor_origin_and_local_region() {
+        let screen = screenshots::Screen::new(&screenshots::display_info::DisplayInfo {
+            id: 2,
+            name: "DISPLAY2".into(),
+            friendly_name: "Left monitor".into(),
+            raw_handle: Default::default(),
+            x: -1920,
+            y: 120,
+            width: 1920,
+            height: 1080,
+            width_mm: 0,
+            height_mm: 0,
+            rotation: 0.0,
+            scale_factor: 1.5,
+            frequency: 60.0,
+            is_primary: false,
+            is_builtin: false,
+        });
+        let region = selection::Region {
+            physical_x: 20,
+            physical_y: 40,
+            physical_width: 640,
+            physical_height: 480,
+        };
+        assert_eq!(recording_target((screen, region)), ((-1920, 120), region));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn recording_logs_monitor_coordinates_only_after_selection_succeeds() {
+        if !run_log_test() {
+            return;
+        }
+        let logged = collect_test_log(check_recording_paths);
+        assert_eq!(
+            logged.matches("Starting recording at (-1920, 10)").count(),
+            3,
+            "{logged}"
+        );
+        assert!(
+            logged.contains("Failed to start recording: encoder init failed"),
+            "{logged}"
+        );
+        assert!(logged.contains("Recording saved to: out.mp4"), "{logged}");
+        assert!(
+            logged.contains("Recording error: finalize failed"),
+            "{logged}"
+        );
+        assert!(!logged.contains("Selection cancelled"), "{logged}");
+    }
+
     #[test]
     fn test_run_select_record_with_all_branches() {
-        log::set_max_level(log::LevelFilter::Trace);
+        check_recording_paths();
+    }
+
+    fn check_recording_paths() {
         let valid_settings = settings::Settings::default();
         let invalid_fps_settings = settings::Settings {
             recording_fps: 0,
@@ -5082,11 +5895,18 @@ mod tests {
                 _ => Ok(()),
             };
             assert_eq!(result, expected, "result in case {case}");
+            // Mirror the child process now that the recording helper returns diagnostics.
+            if let Err(message) = result {
+                report_child_process_error(&message);
+            }
             assert_eq!(selected.get(), case >= 2, "selection in case {case}");
             assert_eq!(started.get(), case >= 5, "recording in case {case}");
             assert_eq!(finalized.get(), case >= 6, "finalization in case {case}");
         }
+    }
 
+    #[test]
+    fn hotkey_and_autorun_handlers_propagate_results() {
         let hk = HotKey::new(None, global_hotkey::hotkey::Code::PrintScreen);
         for ok in [true, false] {
             let res =
@@ -5095,9 +5915,13 @@ mod tests {
         }
 
         for enabled in [true, false] {
-            sync_autorun_with_handlers(enabled, || {}, || {});
+            assert_eq!(autorun_calls(enabled), (enabled, !enabled));
         }
+    }
 
+    #[test]
+    fn cli_dispatch_reports_the_selected_backend_result() {
+        let valid_settings = settings::Settings::default();
         for case in 0..6 {
             let args = Args {
                 cli: true,
@@ -5112,7 +5936,7 @@ mod tests {
                 select_record: false,
                 window: matches!(case, 2 | 3),
             };
-            let _ = run_cli_with_capture_using_settings(
+            let result = run_cli_with_capture_using_settings(
                 args,
                 &valid_settings,
                 !matches!(case, 1 | 2),
@@ -5131,9 +5955,26 @@ mod tests {
                     }
                 },
             );
+            match case {
+                0 => assert_eq!(
+                    result,
+                    capture::list_screens_checked().map(format_screen_list_output)
+                ),
+                1 => assert!(result
+                    .unwrap_err()
+                    .contains("Unsupported output extension '.gif'")),
+                2 => assert_eq!(result.unwrap(), "Screenshot saved to: win.png"),
+                3 => assert_eq!(result.unwrap_err(), "win err"),
+                4 => assert_eq!(result.unwrap(), "Screenshot saved to: cap.png"),
+                _ => assert_eq!(result.unwrap_err(), "cap err"),
+            }
         }
+    }
 
+    #[test]
+    fn screenshot_folder_opens_only_after_creation() {
         for ok in [true, false] {
+            let opened = Cell::new(false);
             open_screenshots_folder_at_with_handlers(
                 Path::new("."),
                 |_| {
@@ -5143,12 +5984,16 @@ mod tests {
                         Err("mkdir err".to_string())
                     }
                 },
-                |_| {},
+                |_| opened.set(true),
             );
+            assert_eq!(opened.get(), ok);
         }
+    }
 
+    #[test]
+    fn selection_preserves_cancellation_and_distinguishes_clipboard_errors() {
         for case in 0..4 {
-            let _ = run_selection_with_clipboard(
+            let result = run_selection_with_clipboard(
                 || match case {
                     0 => Err("Selection cancelled".to_string()),
                     1 => Err("Display error".to_string()),
@@ -5162,18 +6007,25 @@ mod tests {
                     }
                 },
             );
+            assert_eq!(
+                result.as_ref().map_err(String::as_str),
+                [
+                    Err("Selection cancelled"),
+                    Err("Selection error: Display error"),
+                    Err("clipboard err"),
+                    Ok(&()),
+                ][case]
+            );
         }
+    }
 
-        // open_log_file with empty parent (None) and blocked parent directory
+    #[test]
+    fn log_file_rejects_empty_and_blocked_paths() {
         assert!(open_log_file(Path::new("")).is_err());
-        let temp_dir =
-            std::env::temp_dir().join(format!("rustshot_open_log_err_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let blocker = temp_dir.join("blocker");
+        let temp_dir = tempfile::tempdir().unwrap();
+        let blocker = temp_dir.path().join("blocker");
         std::fs::write(&blocker, b"x").unwrap();
         assert!(open_log_file(&blocker.join("sub").join("rustshot.log")).is_err());
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -5195,6 +6047,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn enqueue_tracked_save(
+        worker: &mut SaveWorker,
+        report: &std::sync::mpsc::Sender<usize>,
+        id: usize,
+        startup: io::Result<()>,
+    ) -> bool {
+        let report = report.clone();
+        worker.enqueue_with(
+            move || report.send(id).unwrap(),
+            |rx| {
+                startup?;
+                SaveWorker::spawn(rx)
+            },
+        )
+    }
+
+    #[test]
+    fn save_worker_retries_after_thread_start_failed() {
+        let mut worker = SaveWorker::default();
+        let (report, saved) = std::sync::mpsc::channel();
+        let failure = Err(io::Error::other("no threads available"));
+        assert!(!enqueue_tracked_save(&mut worker, &report, 1, failure));
+        assert!(worker.sender.is_none() && worker.join.is_none());
+        assert!(enqueue_tracked_save(&mut worker, &report, 2, Ok(())));
+        worker.shutdown();
+        assert_eq!(saved.try_iter().collect::<Vec<_>>(), [2]);
+    }
+
     #[test]
     fn save_worker_reuses_one_thread_and_shutdown_is_idempotent() {
         let mut worker = SaveWorker::default();
@@ -5213,67 +6093,52 @@ mod tests {
 
     #[test]
     fn save_worker_rejects_disconnected_queue_and_restarts_after_shutdown() {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<SaveJob>(1);
-        drop(receiver);
-        let mut worker = SaveWorker {
-            sender: Some(sender),
-            join: None,
-        };
-        assert!(!worker.enqueue(|| panic!("disconnected job must not run")));
+        let mut worker = disconnected_worker();
+        let (report, saved) = std::sync::mpsc::channel();
+        assert!(!enqueue_tracked_save(&mut worker, &report, 1, Ok(())));
         worker.shutdown();
 
-        let (done, result) = std::sync::mpsc::channel();
-        assert!(worker.enqueue(move || done.send(()).unwrap()));
+        assert!(enqueue_tracked_save(&mut worker, &report, 2, Ok(())));
         worker.shutdown();
-        assert_eq!(result.try_recv(), Ok(()));
+        assert_eq!(saved.try_iter().collect::<Vec<_>>(), [2]);
     }
 
     #[test]
     fn save_worker_preserves_fifo_drains_on_drop_and_bounds_queue() {
-        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
 
-        let log = Arc::new(Mutex::new(Vec::new()));
+        let (report, saved) = std::sync::mpsc::channel();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Arc::new(Mutex::new(release_rx));
 
         {
             let mut worker = SaveWorker::default();
-            let log0 = Arc::clone(&log);
-            let rx0 = Arc::clone(&release_rx);
+            let first = report.clone();
             assert!(worker.enqueue(move || {
-                let _ = entered_tx.send(());
-                let _ = rx0.lock().unwrap().recv();
-                log0.lock().unwrap().push(0usize);
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                first.send(0).unwrap();
             }));
-            entered_rx.recv().unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-            for i in 1..=SAVE_WORKER_QUEUE_CAPACITY {
-                let log_i = Arc::clone(&log);
-                assert!(
-                    worker.enqueue(move || log_i.lock().unwrap().push(i)),
-                    "queue slot {i} should be accepted"
+            for id in 1..=SAVE_WORKER_QUEUE_CAPACITY + 1 {
+                assert_eq!(
+                    enqueue_tracked_save(&mut worker, &report, id, Ok(())),
+                    id <= SAVE_WORKER_QUEUE_CAPACITY,
+                    "unexpected admission for queue slot {id}"
                 );
             }
-            assert!(
-                !worker.enqueue(|| {}),
-                "queue beyond capacity must drop rather than block"
-            );
             release_tx.send(()).unwrap();
         }
 
-        let recorded = log.lock().unwrap().clone();
         let expected: Vec<usize> = (0..=SAVE_WORKER_QUEUE_CAPACITY).collect();
-        assert_eq!(recorded, expected);
+        assert_eq!(saved.try_iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]
     fn default_log_level_matches_build_profile() {
-        let expected = if cfg!(debug_assertions) {
-            log::LevelFilter::Debug
-        } else {
-            log::LevelFilter::Info
-        };
-        assert_eq!(default_log_level(), expected);
+        assert_eq!(log_level_for(true), log::LevelFilter::Debug);
+        assert_eq!(log_level_for(false), log::LevelFilter::Info);
+        assert_eq!(default_log_level(), log_level_for(cfg!(debug_assertions)));
     }
 }
