@@ -86,6 +86,13 @@ mod tests {
     }
 
     #[test]
+    fn image_transfer_accepts_exactly_512_mib_but_rejects_one_more_pixel() {
+        let pixels = 512 * 1024 * 1024 / 4;
+        assert_eq!(image_byte_count(pixels, 1), Ok(512 * 1024 * 1024));
+        assert!(image_byte_count(pixels + 1, 1).is_err());
+    }
+
+    #[test]
     fn unreasonable_dimensions_are_rejected_before_allocating() {
         for (width, height) in [(0u32, 1u32), (u32::MAX, u32::MAX), (16384, 16384)] {
             let header = [width.to_le_bytes(), height.to_le_bytes()].concat();
