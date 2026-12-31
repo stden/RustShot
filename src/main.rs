@@ -3541,6 +3541,37 @@ mod tests {
     // file_manager_command (Linux) — builds the command without running it
     // -------------------------------------------------------------------------
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn opening_the_screenshot_folder_launches_the_file_manager() {
+        const FOLDER: &str = "/tmp/RustShot screenshots";
+        const CHILD: &str = "RUSTSHOT_TEST_FILE_MANAGER";
+        if std::env::var_os(CHILD).is_some() {
+            open_screenshot_directory(Path::new(FOLDER));
+            return;
+        }
+
+        // Give just the child a private PATH. Its file manager echoes the
+        // directory back through the captured stdout pipe, without opening a GUI.
+        let bin = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let manager = bin.path().join(FILE_MANAGER);
+        std::fs::write(&manager, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(manager, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::opening_the_screenshot_folder_launches_the_file_manager",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PATH", bin.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(FOLDER));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn screenshot_folder_opens_with_xdg_open() {

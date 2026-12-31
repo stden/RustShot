@@ -453,6 +453,10 @@ fn build_physical_screen_layouts(
     physical_x[anchor_index] = Some(0);
     physical_y[anchor_index] = Some(0);
 
+    #[cfg(test)]
+    let mut visited = std::collections::HashSet::new();
+    #[cfg(test)]
+    let mut last_unresolved = None;
     let mut queue = Vec::with_capacity(len);
     queue.push(anchor_index);
     let mut queue_head = 0;
@@ -463,6 +467,8 @@ fn build_physical_screen_layouts(
             let reference_index = queue[queue_head];
             queue_head += 1;
             let reference = &inputs[reference_index];
+            #[cfg(test)]
+            assert!(visited.insert(reference_index), "monitor processed twice");
             let reference_x = physical_x[reference_index].unwrap();
             let reference_y = physical_y[reference_index].unwrap();
 
@@ -496,6 +502,20 @@ fn build_physical_screen_layouts(
 
         // A failed lookup costs O(1). Each O(n) nearest-neighbor search resolves
         // one of at most 2n coordinates, so all fallback sweeps cost O(n²).
+        #[cfg(test)]
+        {
+            let unresolved = physical_x
+                .iter()
+                .chain(&physical_y)
+                .filter(|coord| coord.is_none())
+                .count();
+            assert!(
+                last_unresolved
+                    .replace(unresolved)
+                    .is_none_or(|last| unresolved < last),
+                "monitor fallback repeated without resolving a coordinate"
+            );
+        }
         let mut x_bounds = FallbackBounds::empty();
         let mut y_bounds = FallbackBounds::empty();
         for (index, input) in inputs.iter().enumerate() {
@@ -4851,6 +4871,19 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_monitor_can_finish_a_partially_resolved_layout() {
+        let screens = [
+            screen_layout((0, 0, 100, 100), (100, 100), true),
+            screen_layout((100, 0, 100, 300), (100, 300), false),
+            screen_layout((0, 150, 100, 100), (200, 200), false),
+        ];
+        // The primary gives the third monitor its X origin. The tall right
+        // neighbor supplies its Y offset at the third monitor's double scale.
+        let layouts = build_physical_screen_layouts(&screens).unwrap();
+        assert_eq!((layouts[2].physical_x, layouts[2].physical_y), (0, 300));
+    }
+
+    #[test]
     fn build_physical_screen_layouts_three_monitors_horizontal() {
         let layouts = build_physical_screen_layouts(&[
             make_screen(0, 0, 1920, 1080, 1920, 1080),
@@ -9039,13 +9072,27 @@ mod tests {
                 return;
             }
 
-            struct Redraws(Vec<WindowId>);
-            impl ApplicationHandler for Redraws {
+            #[derive(Default)]
+            struct Redraws<'a> {
+                ids: Vec<WindowId>,
+                release: Option<(&'a mut SelectionApp, WindowId)>,
+            }
+            impl ApplicationHandler for Redraws<'_> {
                 fn resumed(&mut self, _: &ActiveEventLoop) {}
+
+                fn about_to_wait(&mut self, active: &ActiveEventLoop) {
+                    if let Some((app, id)) = self.release.take() {
+                        app.window_event(
+                            active,
+                            id,
+                            mouse(MouseButton::Left, ElementState::Released),
+                        );
+                    }
+                }
 
                 fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
                     if matches!(event, WindowEvent::RedrawRequested) {
-                        self.0.push(id);
+                        self.ids.push(id);
                     }
                 }
             }
@@ -9076,12 +9123,23 @@ mod tests {
             }));
             event_loop.pump_app_events(Some(Duration::ZERO), &mut setup);
             assert_eq!(ids.len(), app.monitor_count());
+
+            // A release without a preceding drag must not schedule a redraw.
+            let mut idle = Redraws {
+                release: Some((&mut app, ids[1])),
+                ..Redraws::default()
+            };
+            event_loop.pump_app_events(Some(Duration::ZERO), &mut idle);
+            assert!(idle.release.is_none());
+            event_loop.pump_app_events(Some(Duration::ZERO), &mut idle);
+            assert!(idle.ids.is_empty());
+
             for (index, id) in ids.into_iter().enumerate() {
                 assert_eq!(app.find_monitor_by_window_id(id), Some(index));
                 app.request_redraw_for_monitor(index);
-                let mut events = Redraws(Vec::new());
+                let mut events = Redraws::default();
                 event_loop.pump_app_events(Some(Duration::ZERO), &mut events);
-                assert_eq!(events.0, [id]);
+                assert_eq!(events.ids, [id]);
             }
         }
 
@@ -9092,6 +9150,16 @@ mod tests {
                 app.draw();
                 assert_eq!(app.damage.current_pos, None);
                 assert_eq!(app.extra_monitors[0].damage.current_pos, Some((4, 5)));
+                #[cfg(target_os = "linux")]
+                {
+                    let pixels = app.extra_monitors[0]
+                        .surface
+                        .as_mut()
+                        .unwrap()
+                        .fetch()
+                        .unwrap();
+                    assert_eq!(pixels[5 * 16 + 4] & 0x00ff_ffff, RED_CROSSHAIR);
+                }
                 app.window_event(active, first, WindowEvent::CloseRequested);
             });
         }
