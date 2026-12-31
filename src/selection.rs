@@ -4448,6 +4448,57 @@ mod tests {
         assert_eq!(local_region.physical_height, 300);
     }
 
+    fn stacked_physical_layouts() -> Vec<PhysicalScreenLayout> {
+        vec![
+            physical_layout((0, 0, 1920, 1080), (0, 0, 1920, 1080)),
+            physical_layout((0, 1080, 1920, 1080), (0, 1080, 1920, 1080)),
+        ]
+    }
+
+    #[test]
+    fn resolve_recording_selection_rejects_regions_crossing_stacked_monitors() {
+        let error = resolve_recording_selection(
+            &stacked_physical_layouts(),
+            test_region(100, 1000, 400, 300),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("single monitor"));
+    }
+
+    #[test]
+    fn resolve_recording_selection_subtracts_lower_monitor_vertical_offset() {
+        let (screen_index, local_region) = resolve_recording_selection(
+            &stacked_physical_layouts(),
+            test_region(100, 1200, 400, 300),
+        )
+        .expect("region should resolve inside the lower monitor");
+
+        assert_eq!(screen_index, 1);
+        assert_eq!(local_region.physical_x, 100);
+        assert_eq!(local_region.physical_y, 120);
+    }
+
+    #[test]
+    fn set_overlay_pixel_skips_columns_beyond_narrow_buffer() {
+        let mut buffer = vec![0u32; 8];
+
+        set_overlay_pixel(&mut buffer, 2, 8, 4, 2, 0, 0xFF);
+
+        assert_eq!(buffer, vec![0u32; 8]);
+    }
+
+    #[test]
+    fn set_overlay_pixel_skips_rows_past_buffer_end() {
+        let mut buffer = vec![0u32; 4];
+
+        set_overlay_pixel(&mut buffer, 2, 10, 2, 0, 2, 0xFF);
+        assert_eq!(buffer, vec![0u32; 4]);
+
+        set_overlay_pixel(&mut buffer, 2, 10, 2, 1, 1, 0xFF);
+        assert_eq!(buffer, vec![0, 0, 0, 0xFF]);
+    }
+
     // --- logical_end / physical_end tests ---
 
     #[test]
@@ -4669,6 +4720,14 @@ mod tests {
         let reference = make_screen(0, 0, 1920, 1080, 1920, 1080);
         let target = make_screen(0, 3000, 1920, 1080, 1920, 1080);
         assert_eq!(infer_physical_y(&reference, &target, 0), None);
+    }
+
+    #[test]
+    fn infer_physical_y_target_above_matches_only_logical_bottom_edge() {
+        // High-DPI target above: its logical bottom touches the reference, its physical bottom (2160) does not.
+        let reference = make_screen(0, 1080, 1920, 1080, 1920, 1080);
+        let target = make_screen(0, 0, 1920, 1080, 3840, 2160);
+        assert_eq!(infer_physical_y(&reference, &target, 1080), Some(-1080));
     }
 
     // --- infer_physical_y_from_horizontal_neighbor tests ---
@@ -5009,6 +5068,36 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    // The references below come in middle, nearest, farthest order and share one
+    // physical position, so keeping the first, the last or the farthest candidate
+    // gives a different result from keeping the nearest one.
+
+    #[test]
+    fn fallback_physical_x_picks_nearest_of_several_left_neighbors() {
+        let inputs = vec![
+            make_screen(700, 0, 100, 100, 100, 100), // gap 200
+            make_screen(850, 0, 100, 100, 100, 100), // gap 50
+            make_screen(0, 0, 100, 100, 100, 100),   // gap 900
+            make_screen(1000, 0, 100, 100, 100, 100),
+        ];
+        let positions = vec![Some(0), Some(0), Some(0), None];
+        // Candidates: 300, 150 and 1000.
+        assert_eq!(fallback_physical_x(&inputs, &positions, 3), Some(150));
+    }
+
+    #[test]
+    fn fallback_physical_x_picks_nearest_of_several_right_neighbors() {
+        let inputs = vec![
+            make_screen(0, 0, 100, 100, 100, 100),
+            make_screen(300, 0, 100, 100, 100, 100), // gap 200
+            make_screen(150, 0, 100, 100, 100, 100), // gap 50
+            make_screen(1000, 0, 100, 100, 100, 100), // gap 900
+        ];
+        let positions = vec![None, Some(1000), Some(1000), Some(1000)];
+        // Candidates: 700, 850 and 0.
+        assert_eq!(fallback_physical_x(&inputs, &positions, 0), Some(850));
+    }
+
     // --- fallback_physical_y tests ---
 
     #[test]
@@ -5061,6 +5150,32 @@ mod tests {
         let positions = vec![Some(0)];
         let result = fallback_physical_y(&inputs, &positions, 5);
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn fallback_physical_y_picks_nearest_of_several_above_neighbors() {
+        let inputs = vec![
+            make_screen(0, 700, 100, 100, 100, 100), // gap 200
+            make_screen(0, 850, 100, 100, 100, 100), // gap 50
+            make_screen(0, 0, 100, 100, 100, 100),   // gap 900
+            make_screen(0, 1000, 100, 100, 100, 100),
+        ];
+        let positions = vec![Some(0), Some(0), Some(0), None];
+        // Candidates: 300, 150 and 1000.
+        assert_eq!(fallback_physical_y(&inputs, &positions, 3), Some(150));
+    }
+
+    #[test]
+    fn fallback_physical_y_picks_nearest_of_several_below_neighbors() {
+        let inputs = vec![
+            make_screen(0, 0, 100, 100, 100, 100),
+            make_screen(0, 300, 100, 100, 100, 100), // gap 200
+            make_screen(0, 150, 100, 100, 100, 100), // gap 50
+            make_screen(0, 1000, 100, 100, 100, 100), // gap 900
+        ];
+        let positions = vec![None, Some(1000), Some(1000), Some(1000)];
+        // Candidates: 700, 850 and 0.
+        assert_eq!(fallback_physical_y(&inputs, &positions, 0), Some(850));
     }
 
     // =========================================================================
@@ -5614,6 +5729,41 @@ mod tests {
         assert_eq!(
             infer_physical_x_from_vertical_neighbor(&reference, &target, 0),
             Some(160)
+        );
+    }
+
+    #[test]
+    fn infer_physical_y_from_horizontal_neighbor_matches_only_target_logical_right_edge() {
+        // Only target_right == reference.logical_x holds; the target's physical right (3840) does not touch.
+        let reference = screen_layout((1920, 40, 1920, 1080), (1920, 1080), true);
+        let target = screen_layout((0, 100, 1920, 1080), (3840, 2160), false);
+        // y_diff = 100 - 40 = 60, scale ratio = 2.0, so physical y = 40 + 120 = 160.
+        assert_eq!(
+            infer_physical_y_from_horizontal_neighbor(&reference, &target, 40),
+            Some(160)
+        );
+    }
+
+    #[test]
+    fn infer_physical_y_from_horizontal_neighbor_matches_only_reference_physical_right_edge() {
+        // Scaled reference: logical right 1280, physical right 1920 == target.logical_x.
+        let reference = screen_layout((0, 0, 1280, 720), (1920, 1080), true);
+        let target = screen_layout((1920, 100, 1920, 1080), (1920, 1080), false);
+        assert_eq!(
+            infer_physical_y_from_horizontal_neighbor(&reference, &target, 0),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn infer_physical_x_from_vertical_neighbor_matches_only_target_logical_bottom_edge() {
+        // Only target_bottom == reference.logical_y holds; the target's physical bottom (2160) does not touch.
+        let reference = screen_layout((0, 1080, 1920, 1080), (1920, 1080), true);
+        let target = screen_layout((300, 0, 1920, 1080), (3840, 2160), false);
+        // x_diff = 300, scale ratio = 3840/1920 = 2.0, so physical x = 0 + 600.
+        assert_eq!(
+            infer_physical_x_from_vertical_neighbor(&reference, &target, 0),
+            Some(600)
         );
     }
 
@@ -9871,6 +10021,40 @@ mod tests {
         assert_eq!(scheduler.take_due(now + fast), [2, 5]);
         scheduler.mark_dirty(0);
         assert_eq!(scheduler.deadline(), Some(now + fast + default));
+    }
+
+    #[test]
+    fn screen_layout_metadata_preserves_geometry_scale_and_primary_flag() {
+        let mut screen = Screen {
+            display_info: screenshots::display_info::DisplayInfo {
+                id: 7,
+                name: String::new(),
+                friendly_name: String::new(),
+                #[cfg(target_os = "linux")]
+                raw_handle: xcb::Xid::none(),
+                #[cfg(not(target_os = "linux"))]
+                raw_handle: Default::default(),
+                x: -1920,
+                y: 120,
+                width: 1920,
+                height: 1080,
+                width_mm: 530,
+                height_mm: 300,
+                rotation: 0.0,
+                scale_factor: 1.25,
+                frequency: 60.0,
+                is_primary: false,
+                is_builtin: false,
+            },
+        };
+
+        for primary in [false, true] {
+            screen.display_info.is_primary = primary;
+            assert_eq!(
+                screen_layout_metadata(&screen),
+                (-1920, 120, 1920, 1080, 1.25, primary)
+            );
+        }
     }
 
     #[test]

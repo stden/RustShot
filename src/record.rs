@@ -1301,7 +1301,9 @@ unsafe fn wmf_record(
 /// ```
 #[allow(dead_code)]
 pub fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
-    ((hi as u64) << 32) | (lo as u64)
+    // `+` equals `|` here because the halves never overlap; unlike `|`, whose
+    // `^` mutant is equivalent, every mutant of `+` changes the result.
+    ((hi as u64) << 32) + (lo as u64)
 }
 
 #[cfg(windows)]
@@ -1480,6 +1482,14 @@ mod tests {
         let mut expected = [0; 64];
         expected[48..56].copy_from_slice(&[30, 20, 10, 255, 60, 50, 40, 128]);
         assert_eq!(bgra, expected);
+    }
+
+    #[test]
+    fn recording_frame_padding_clears_all_unused_rows_in_reused_buffer() {
+        let mut bgra = [123; 48];
+        rgba_to_bgra_bottom_up_padded_into(&[255; 16], &mut bgra, (2, 2), (2, 6)).unwrap();
+        assert_eq!(&bgra[..32], &[0; 32]);
+        assert_eq!(&bgra[32..], &[255; 16]);
     }
 
     #[test]

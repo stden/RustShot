@@ -313,16 +313,11 @@ pub fn format_settings_json(settings: &Settings) -> String {
 /// - Move to a real JSON parser if the format grows beyond the current small
 ///   flat schema.
 pub fn parse_settings_json(json: &str) -> Settings {
-    const SEEN_SCREENSHOTS_DIR: u8 = 1 << 0;
+    const SEEN_SCREENSHOTS_DIR: u8 = 1;
     const SEEN_RECORDINGS_DIR: u8 = 1 << 1;
     const SEEN_DEFAULT_FORMAT: u8 = 1 << 2;
     const SEEN_RECORDING_FPS: u8 = 1 << 3;
     const SEEN_AUTO_START: u8 = 1 << 4;
-    const SEEN_ALL: u8 = SEEN_SCREENSHOTS_DIR
-        | SEEN_RECORDINGS_DIR
-        | SEEN_DEFAULT_FORMAT
-        | SEEN_RECORDING_FPS
-        | SEEN_AUTO_START;
 
     let mut screenshots_dir: Option<PathBuf> = None;
     let mut recordings_dir: Option<PathBuf> = None;
@@ -335,7 +330,7 @@ pub fn parse_settings_json(json: &str) -> Settings {
     let mut index = 0;
     let mut depth = 0usize;
 
-    while index < bytes.len() && seen_mask != SEEN_ALL {
+    while index < bytes.len() {
         match bytes[index] {
             b'{' | b'[' => {
                 depth += 1;
@@ -381,9 +376,10 @@ pub fn parse_settings_json(json: &str) -> Settings {
                 let after_colon = &json[index..];
 
                 if is_new_known_key
-                    && (key_bit
-                        & (SEEN_SCREENSHOTS_DIR | SEEN_RECORDINGS_DIR | SEEN_DEFAULT_FORMAT))
-                        != 0
+                    && matches!(
+                        key_bit,
+                        SEEN_SCREENSHOTS_DIR | SEEN_RECORDINGS_DIR | SEEN_DEFAULT_FORMAT
+                    )
                 {
                     if let Some((val, consumed)) = parse_json_string_value(after_colon) {
                         index += consumed;
@@ -838,6 +834,15 @@ mod tests {
         assert_eq!(json.matches("\"recording_fps\"").count(), 1);
         settings.extra_fields.remove("recording_fps");
         assert_eq!(parse_settings_json(&json), settings);
+    }
+
+    #[test]
+    fn extra_fields_keep_spaced_keys_and_skip_members_outside_the_top_object() {
+        assert_eq!(
+            unknown_json_fields(r#"{"future" : 1}"#),
+            BTreeMap::from([("future".to_string(), "1".to_string())])
+        );
+        assert!(unknown_json_fields(r#"[{"future": 1}]"#).is_empty());
     }
 
     #[test]
@@ -2653,6 +2658,31 @@ mod tests {
     // -------------------------------------------------------------------------
     // parse_settings_json — extra/unknown keys ignored
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn parse_settings_json_reads_every_known_key_in_each_rotation() {
+        let fields = [
+            r#""screenshots_dir":"shots""#,
+            r#""recordings_dir":"recs""#,
+            r#""default_format":"jpg""#,
+            r#""recording_fps":24"#,
+            r#""auto_start":false"#,
+        ];
+        for start in 0..fields.len() {
+            let rotated: Vec<&str> = fields[start..]
+                .iter()
+                .chain(&fields[..start])
+                .copied()
+                .collect();
+            let json = format!("{{{}}}", rotated.join(","));
+            let settings = parse_settings_json(&json);
+            assert_eq!(settings.screenshots_dir, PathBuf::from("shots"), "{json}");
+            assert_eq!(settings.recordings_dir, PathBuf::from("recs"), "{json}");
+            assert_eq!(settings.default_format, "jpg", "{json}");
+            assert_eq!(settings.recording_fps, 24, "{json}");
+            assert!(!settings.auto_start, "{json}");
+        }
+    }
 
     #[test]
     fn parse_settings_json_ignores_unknown_keys() {

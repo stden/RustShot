@@ -1,12 +1,15 @@
 """Keep the required GitHub check in sync with all jobs in the PR workflow."""
 
 import json
+import re
 import unittest
 from pathlib import Path
 
 import yaml
 
 GITHUB = Path(__file__).resolve().parents[1] / ".github"
+SRC = GITHUB.parent / "src"
+WINDOWS_ONLY_MODULE = re.compile(r"#\[cfg\(windows\)\]\s*mod (\w+);")
 
 
 class MergeGateTests(unittest.TestCase):
@@ -39,6 +42,22 @@ class MergeGateTests(unittest.TestCase):
         self.assertIn('--re "$WINDOWS_MUTANTS"', run["run"])
         self.assertIn('--exclude-re "$WINDOWS_MUTANTS"', run["run"])
         self.assertFalse(run.get("continue-on-error"))
+
+    def test_linux_mutation_shards_exclude_windows_only_modules_by_file(self) -> None:
+        # cargo-mutants 27.1.0 applies no name regex to "delete field" mutants,
+        # so --exclude-re alone leaks them from cfg(windows) modules into Linux shards.
+        modules = [
+            name
+            for root in ("main.rs", "lib.rs")
+            for name in WINDOWS_ONLY_MODULE.findall((SRC / root).read_text(encoding="utf-8"))
+        ]
+        self.assertIn("settings_dialog", modules)
+        workflow = yaml.safe_load((GITHUB / "workflows/mutations.yml").read_text(encoding="utf-8"))
+        run = next(s for s in workflow["jobs"]["mutations"]["steps"] if "cargo mutants " in s.get("run", ""))
+        windows, linux = run["run"].split('if [[ "$RUNNER_OS" == Windows ]]; then', 1)[1].split("else", 1)
+        for module in modules:
+            self.assertIn(f"--exclude src/{module}.rs", linux)
+            self.assertNotIn(f"src/{module}.rs", windows)
 
     def test_gate_requires_every_job(self) -> None:
         workflow = yaml.safe_load((GITHUB / "workflows/ci.yml").read_text(encoding="utf-8"))
