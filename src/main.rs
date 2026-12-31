@@ -2068,12 +2068,13 @@ mod tests {
                     #[cfg(windows)]
                     tray::MenuCommand::Settings,
                     tray::MenuCommand::Exit,
-                    tray::MenuCommand::OpenFolder,
+                    // A broken exit path must not launch a file manager in the test session.
+                    tray::MenuCommand::Exit,
                 ]
                 .into_iter();
                 self.0.process_commands(active, &mut commands);
                 assert!(active.exiting());
-                assert_eq!(commands.next(), Some(tray::MenuCommand::OpenFolder));
+                assert_eq!(commands.as_slice(), &[tray::MenuCommand::Exit]);
             }
 
             fn exiting(&mut self, active: &ActiveEventLoop) {
