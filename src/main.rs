@@ -1518,10 +1518,13 @@ mod tests {
 
     #[test]
     fn tray_polls_only_when_due_and_reloads_only_changed_files() {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
+        let before = Instant::now();
         let mut app = test_tray();
         let first = app.next_settings_check;
+        let delay = Duration::from_millis(500);
+        assert!((before + delay..=Instant::now() + delay).contains(&first));
         let now = first - Duration::from_millis(1);
         let reads = Cell::new(0);
         let loads = Cell::new(0);
