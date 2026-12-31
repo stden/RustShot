@@ -1209,7 +1209,7 @@ fn draw_overlay_primitives(
     current_pos: Option<(i32, i32)>,
 ) {
     if let (Some(start), Some(end)) = (start_pos, current_pos) {
-        const CYAN_BORDER: u32 = (200 << 8) | 255;
+        const CYAN_BORDER: u32 = 0x0000_c8ff;
         let BorderGeometry {
             x1,
             y1,
@@ -1305,6 +1305,10 @@ struct CrosshairMotion {
 }
 
 impl OverlayDamage {
+    fn surface_size_changed(self, buf_w: usize, buf_h: usize) -> bool {
+        self.surface_size != Some((buf_w, buf_h))
+    }
+
     // Drawing and presentation must agree on which lines moved.
     fn crosshair_motion(
         self,
@@ -1331,7 +1335,7 @@ impl OverlayDamage {
         start: Option<(i32, i32)>,
         cursor: Option<(i32, i32)>,
     ) -> Option<softbuffer::Rect> {
-        if self.surface_size != Some((buf_w, buf_h)) || self.start_pos != start {
+        if self.surface_size_changed(buf_w, buf_h) || self.start_pos != start {
             return None;
         }
         let (ax, ay) = start?;
@@ -1381,7 +1385,7 @@ pub fn update_selection_overlay_frame(
         return;
     }
 
-    if damage.surface_size != Some((buf_w, buf_h)) {
+    if damage.surface_size_changed(buf_w, buf_h) {
         render_selection_overlay_frame(
             buffer,
             buf_w,
@@ -1601,12 +1605,9 @@ fn push_primitive_damage_rects(
         let cx = pos.0 as usize;
         let cy = pos.1 as usize;
 
-        if cy < buf_h {
-            push_clamped_damage_rect(rects, 0, cy, buf_w, cy + 1, buf_w, buf_h);
-        }
-        if cx < buf_w {
-            push_clamped_damage_rect(rects, cx, 0, cx + 1, buf_h, buf_w, buf_h);
-        }
+        // Clipping drops off-screen lines, including negative positions cast to usize.
+        push_clamped_damage_rect(rects, 0, cy, buf_w, cy.saturating_add(1), buf_w, buf_h);
+        push_clamped_damage_rect(rects, cx, 0, cx.saturating_add(1), buf_h, buf_w, buf_h);
     }
 }
 
@@ -1626,7 +1627,7 @@ pub fn overlay_present_damage_rects(
         return Vec::new();
     };
 
-    if previous_damage.surface_size != Some((buf_w, buf_h)) {
+    if previous_damage.surface_size_changed(buf_w, buf_h) {
         return vec![softbuffer::Rect {
             x: 0,
             y: 0,
@@ -2013,7 +2014,7 @@ fn draw_monitor_surface(
     let buf_h = buffer.height().get() as usize;
     let src_w = screen_width as usize;
 
-    if damage.surface_size != Some((buf_w, buf_h)) {
+    if damage.surface_size_changed(buf_w, buf_h) {
         log::debug!(
             "Selection surface {buf_w}x{buf_h}, captured width {src_w}, pixels {}",
             packed_background.len()
@@ -2085,6 +2086,18 @@ fn monitor_window_attributes(
     }
 }
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn monitor_at_position(
+    event_loop: &ActiveEventLoop,
+    x: i32,
+    y: i32,
+) -> Result<winit::monitor::MonitorHandle, String> {
+    event_loop
+        .available_monitors()
+        .find(|monitor| monitor.position() == PhysicalPosition::new(x, y))
+        .ok_or_else(|| format!("Selection monitor at ({x}, {y}) is no longer available"))
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn resolved_monitor_attributes(
     _event_loop: &ActiveEventLoop,
@@ -2096,10 +2109,7 @@ fn resolved_monitor_attributes(
     let attrs = monitor_window_attributes(OVERLAY_PLATFORM, width, height, x, y);
     #[cfg(windows)]
     let attrs = {
-        let monitor = _event_loop
-            .available_monitors()
-            .find(|monitor| monitor.position() == PhysicalPosition::new(x, y))
-            .ok_or_else(|| format!("Selection monitor at ({x}, {y}) is no longer available"))?;
+        let monitor = monitor_at_position(_event_loop, x, y)?;
         attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(monitor))))
     };
 
@@ -2726,48 +2736,40 @@ impl ApplicationHandler for SelectionApp {
                 }
             }
             WindowEvent::Resized(new_size) => {
+                let (window, surface, surface_size, damage) = if monitor_index == 0 {
+                    (
+                        self.window.as_ref(),
+                        &mut self.surface,
+                        &mut self.surface_size,
+                        &mut self.damage,
+                    )
+                } else {
+                    let Some(monitor) = self.extra_monitors.get_mut(monitor_index - 1) else {
+                        return;
+                    };
+                    (
+                        monitor.window.as_ref(),
+                        &mut monitor.surface,
+                        &mut monitor.surface_size,
+                        &mut monitor.damage,
+                    )
+                };
                 // DPI/fullscreen creation can queue obsolete resize events.
                 // Query the current Win32 client size before reallocating a DIB.
-                let current_window = if monitor_index == 0 {
-                    self.window.as_ref()
-                } else {
-                    self.extra_monitors
-                        .get(monitor_index - 1)
-                        .and_then(|monitor| monitor.window.as_ref())
-                };
-                let actual_size = current_window.filter(|_| cfg!(windows)).map(|window| {
+                let actual_size = window.filter(|_| cfg!(windows)).map(|window| {
                     let size = window.inner_size();
                     (size.width, size.height)
                 });
-                let mut resized = false;
-                if monitor_index == 0 {
-                    if let Some((w, h)) = next_monitor_surface_size(
-                        self.surface_size,
-                        (new_size.width, new_size.height),
-                        actual_size,
-                    ) {
-                        self.surface_size = Some((w.get(), h.get()));
-                        if let Some(surface) = &mut self.surface {
-                            let _ = surface.resize(w, h);
-                        }
-                        self.damage = OverlayDamage::default();
-                        resized = true;
+                if let Some((w, h)) = next_monitor_surface_size(
+                    *surface_size,
+                    (new_size.width, new_size.height),
+                    actual_size,
+                ) {
+                    *surface_size = Some((w.get(), h.get()));
+                    if let Some(surface) = surface {
+                        let _ = surface.resize(w, h);
                     }
-                } else if let Some(mon) = self.extra_monitors.get_mut(monitor_index - 1) {
-                    if let Some((w, h)) = next_monitor_surface_size(
-                        mon.surface_size,
-                        (new_size.width, new_size.height),
-                        actual_size,
-                    ) {
-                        mon.surface_size = Some((w.get(), h.get()));
-                        if let Some(surface) = &mut mon.surface {
-                            let _ = surface.resize(w, h);
-                        }
-                        mon.damage = OverlayDamage::default();
-                        resized = true;
-                    }
-                }
-                if resized {
+                    *damage = OverlayDamage::default();
                     self.draw_monitor(monitor_index);
                 }
             }
@@ -9408,6 +9410,18 @@ mod tests {
             }
         }
 
+        #[test]
+        fn monitor_lookup_requires_the_requested_origin() {
+            with_active_loop(|active, _| {
+                let origin = active.available_monitors().next().unwrap().position();
+                let monitor = monitor_at_position(active, origin.x, origin.y).unwrap();
+                assert_eq!(monitor.position(), origin);
+                let error = monitor_at_position(active, i32::MIN, i32::MIN).unwrap_err();
+                assert!(error.contains("no longer available"));
+                active.exit();
+            });
+        }
+
         #[cfg(windows)]
         #[test]
         fn native_monitor_attributes_select_the_requested_display_before_surface_creation() {
@@ -9844,6 +9858,21 @@ mod tests {
     }
 
     #[test]
+    fn crosshair_damage_clips_each_axis_at_the_surface_edges() {
+        let damage = |cursor| {
+            let mut rects = Vec::new();
+            push_primitive_damage_rects(&mut rects, 4, 2, None, Some(cursor));
+            rects
+                .iter()
+                .map(|r| (r.x, r.y, r.width.get(), r.height.get()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(damage((4, 1)), [(0, 1, 4, 1)]);
+        assert_eq!(damage((3, 2)), [(3, 0, 1, 2)]);
+        assert!(damage((-1, -1)).is_empty());
+    }
+
+    #[test]
     fn test_overlay_present_damage_rects_crosshair_and_rectangle_bands() {
         let prev = OverlayDamage {
             surface_size: Some((100, 80)),
@@ -10071,6 +10100,25 @@ mod tests {
                 assert!(DeleteDC(other).as_bool());
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_cursor_capture_keeps_the_offset_of_a_scaled_monitor() {
+        if !crate::desktop_test::run_on_private_display() {
+            return;
+        }
+
+        // Model a scaled monitor within the private 320 x 240 X11 root.
+        let mut screen = crate::capture::all_screens().unwrap().remove(0);
+        screen.display_info.x = 10;
+        screen.display_info.y = 6;
+        screen.display_info.width = 24;
+        screen.display_info.height = 16;
+        screen.display_info.scale_factor = 2.0;
+        let capture = capture_at_position(&[screen], Some((12, 8))).unwrap();
+        assert_eq!((capture.origin_x, capture.origin_y), (20, 12));
+        assert_eq!((capture.width, capture.height), (48, 32));
     }
 
     #[test]
