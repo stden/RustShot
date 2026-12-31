@@ -4210,6 +4210,17 @@ mod tests {
             }
             let mut encoder = Some(filled_rx);
             let mut captured = 0;
+            // If capture never calls back, it cannot send its own stop signal.
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let timeout_stop = stop_tx.clone();
+            let watchdog = thread::spawn(move || {
+                if done_rx.recv_timeout(Duration::from_secs(5))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    let _ = timeout_stop.send(());
+                    panic!("capture did not finish within five seconds");
+                }
+            });
             capture_frames(120, &stop_rx, free_rx, free_tx, filled_tx, |buf| {
                 captured += 1;
                 assert!(captured <= 2, "capture continued after stop");
@@ -4224,6 +4235,8 @@ mod tests {
                 }
                 Ok(())
             });
+            drop(done_tx);
+            watchdog.join().unwrap();
             assert_eq!(captured, 2);
             if let Some(encoder) = encoder {
                 assert_eq!(encoder.try_recv().unwrap().0, [2; 4]);

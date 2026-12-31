@@ -526,6 +526,10 @@ fn build_physical_screen_layouts(
 
         let mut progress = false;
         for (index, input) in inputs.iter().enumerate() {
+            // Only incomplete screens can add to resolved_count or enter the queue.
+            if physical_x[index].is_some() && physical_y[index].is_some() {
+                continue;
+            }
             let x = x_bounds.resolve(
                 physical_x[index],
                 input.logical_x,
