@@ -61,7 +61,7 @@ class MergeGateTests(unittest.TestCase):
 
     def test_mutation_shards_route_windows_items_and_keep_portable_code_on_linux(self) -> None:
         workflow = yaml.safe_load((GITHUB / "workflows/mutations.yml").read_text(encoding="utf-8"))
-        windows = re.compile(workflow["jobs"]["mutations"]["env"]["WINDOWS_MUTANTS"])
+        windows: str = workflow["jobs"]["mutations"]["env"]["WINDOWS_MUTANTS"]
         for name in (
             "autorun_key", "sync_autorun", "open_directory", "open_directory_with",
             "open_screenshot_directory_win32", "<impl Drop for WindowBitmap>::drop",

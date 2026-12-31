@@ -9428,11 +9428,16 @@ mod tests {
         #[test]
         fn queued_redraw_awaits_paint_and_ignores_events_for_a_removed_monitor() {
             with_overlay(|active, mut app, first, second| {
+                active.set_control_flow(ControlFlow::Poll);
                 app.move_cursor(active, OverlayPlatform::Other, 1, (4, 5));
+                assert_eq!(active.control_flow(), ControlFlow::Poll);
                 assert!(app.redraw_scheduler.dirty_monitors.is_empty());
                 assert_eq!(app.extra_monitors[0].damage.current_pos, None);
                 app.window_event(active, second, WindowEvent::RedrawRequested);
                 assert_eq!(app.extra_monitors[0].damage.current_pos, Some((4, 5)));
+                // Direct presentation updates the cursor without a paint event.
+                app.move_cursor(active, OverlayPlatform::Windows, 1, (5, 6));
+                assert_eq!(app.extra_monitors[0].damage.current_pos, Some((5, 6)));
                 app.extra_monitors.clear();
                 assert_eq!(app.find_monitor_by_window_id(second), None);
                 let before = app.surface_size;
