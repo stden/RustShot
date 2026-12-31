@@ -841,6 +841,15 @@ mod tests {
     }
 
     #[test]
+    fn extra_fields_keep_spaced_keys_and_skip_members_outside_the_top_object() {
+        assert_eq!(
+            unknown_json_fields(r#"{"future" : 1}"#),
+            BTreeMap::from([("future".to_string(), "1".to_string())])
+        );
+        assert!(unknown_json_fields(r#"[{"future": 1}]"#).is_empty());
+    }
+
+    #[test]
     fn settings_preserve_unknown_nested_values_on_round_trip() {
         let json = r#"{"future":{"text":"escaped \\\" value","array":[1,{"x":true}]},"flag":null,"recording_fps":60}"#;
         let formatted = format_settings_json(&parse_settings_json(json));
@@ -2653,6 +2662,31 @@ mod tests {
     // -------------------------------------------------------------------------
     // parse_settings_json — extra/unknown keys ignored
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn parse_settings_json_reads_every_known_key_in_each_rotation() {
+        let fields = [
+            r#""screenshots_dir":"shots""#,
+            r#""recordings_dir":"recs""#,
+            r#""default_format":"jpg""#,
+            r#""recording_fps":24"#,
+            r#""auto_start":false"#,
+        ];
+        for start in 0..fields.len() {
+            let rotated: Vec<&str> = fields[start..]
+                .iter()
+                .chain(&fields[..start])
+                .copied()
+                .collect();
+            let json = format!("{{{}}}", rotated.join(","));
+            let settings = parse_settings_json(&json);
+            assert_eq!(settings.screenshots_dir, PathBuf::from("shots"), "{json}");
+            assert_eq!(settings.recordings_dir, PathBuf::from("recs"), "{json}");
+            assert_eq!(settings.default_format, "jpg", "{json}");
+            assert_eq!(settings.recording_fps, 24, "{json}");
+            assert!(!settings.auto_start, "{json}");
+        }
+    }
 
     #[test]
     fn parse_settings_json_ignores_unknown_keys() {
