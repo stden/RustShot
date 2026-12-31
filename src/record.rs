@@ -4007,6 +4007,11 @@ mod tests {
         assert_eq!(&out[4..8], &[0, 0, 0, 255]);
         assert_eq!(&out[8..12], &[255, 0, 0, 255]);
         assert_eq!(&out[12..16], &[0, 0, 0, 255]);
+
+        // A shorter frame must clear the green pixel left in the bottom row.
+        bgra_top_down_region_to_bottom_up_into(&src[..4], 1, 1, &mut out, 2, 2);
+        assert_eq!(&out[..8], &[0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(&out[8..], &[255, 0, 0, 255, 0, 0, 0, 255]);
     }
 
     #[test]
