@@ -375,17 +375,26 @@ mod tests {
 
     #[test]
     fn control_pipe_read_error_requests_stop() {
-        struct FailedReader;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct FailedReader(Arc<AtomicUsize>);
         impl Read for FailedReader {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("control pipe failed"))
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(io::Error::other("control pipe failed"));
+                }
+                // End a spurious retry so the test reports it without hanging.
+                Ok(0)
             }
         }
 
-        let stop = RecordingStop::listen(FailedReader).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let stop = RecordingStop::listen(FailedReader(reads.clone())).unwrap();
         stop.wait();
 
         assert!(stop.is_stopped());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
     #[test]

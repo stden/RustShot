@@ -4198,8 +4198,43 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // file_manager_command (Linux) — builds the command without running it
+    // Opening the screenshots folder
     // -------------------------------------------------------------------------
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn opening_the_screenshot_folder_launches_the_file_manager() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        const FOLDER: &str = "/tmp/RustShot screenshots";
+        const CHILD: &str = "RUSTSHOT_TEST_FILE_MANAGER";
+        if std::env::var_os(CHILD).is_some() {
+            open_screenshot_directory(Path::new(FOLDER));
+            return;
+        }
+
+        // Give just the child a private PATH. Its file manager echoes the
+        // directory back through the captured stdout pipe, without opening a GUI.
+        let bin = std::env::temp_dir().join(format!("rustshot-manager-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&bin).unwrap();
+        let manager = bin.join(FILE_MANAGER);
+        std::fs::write(&manager, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&manager, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::opening_the_screenshot_folder_launches_the_file_manager",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PATH", &bin)
+            .output();
+        std::fs::remove_file(manager).unwrap();
+        std::fs::remove_dir(bin).unwrap();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(FOLDER));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -335,6 +335,10 @@ pub fn parse_settings_json(json: &str) -> Settings {
     let mut seen_mask: u8 = 0;
 
     let bytes = json.as_bytes();
+    // Each scan should consume at most one step per input byte, including
+    // whitespace and nested values. Bound test runs if a cursor stops advancing.
+    #[cfg(test)]
+    let mut steps = bytes.iter();
     let mut index = 0;
     let mut depth = 0usize;
 
@@ -356,6 +360,8 @@ pub fn parse_settings_json(json: &str) -> Settings {
                 index = token_end + 1;
 
                 if depth != 1 {
+                    #[cfg(test)]
+                    steps.next().expect("JSON cursor failed to advance");
                     continue;
                 }
 
@@ -369,13 +375,19 @@ pub fn parse_settings_json(json: &str) -> Settings {
                 };
 
                 while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+                    #[cfg(test)]
+                    steps.next().expect("JSON cursor failed to advance");
                     index += 1;
                 }
                 if bytes.get(index) != Some(&b':') {
+                    #[cfg(test)]
+                    steps.next().expect("JSON cursor failed to advance");
                     continue;
                 }
                 index += 1;
                 while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+                    #[cfg(test)]
+                    steps.next().expect("JSON cursor failed to advance");
                     index += 1;
                 }
 
@@ -418,6 +430,8 @@ pub fn parse_settings_json(json: &str) -> Settings {
             }
             _ => index += 1,
         }
+        #[cfg(test)]
+        steps.next().expect("JSON cursor failed to advance");
     }
 
     let (screenshots_dir, recordings_dir) = match (screenshots_dir, recordings_dir) {
@@ -468,9 +482,13 @@ fn is_known_settings_key(key: &str) -> bool {
 fn unknown_json_fields(json: &str) -> BTreeMap<String, String> {
     let bytes = json.as_bytes();
     let mut fields = BTreeMap::new();
+    #[cfg(test)]
+    let mut steps = bytes.iter();
     let mut index = 0;
     let mut depth = 0usize;
     while index < bytes.len() {
+        #[cfg(test)]
+        steps.next().expect("JSON cursor failed to advance");
         match bytes[index] {
             b'{' | b'[' => {
                 depth += 1;
@@ -487,6 +505,8 @@ fn unknown_json_fields(json: &str) -> BTreeMap<String, String> {
                 let key = unescape_json_string(&json[index + 1..end]);
                 index = end + 1;
                 while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+                    #[cfg(test)]
+                    steps.next().expect("JSON cursor failed to advance");
                     index += 1;
                 }
                 if depth != 1 || bytes.get(index) != Some(&b':') {
@@ -496,6 +516,8 @@ fn unknown_json_fields(json: &str) -> BTreeMap<String, String> {
                 let start = index;
                 let mut value_depth = 0usize;
                 while index < bytes.len() {
+                    #[cfg(test)]
+                    steps.next().expect("JSON cursor failed to advance");
                     match bytes[index] {
                         b'"' => {
                             let Some((end, _)) = scan_json_string_end(bytes, index + 1) else {
@@ -583,11 +605,15 @@ pub fn benchmark_extract_json_string(json: &str, key: &str) -> Option<String> {
 /// the matching unescaped closing `"`, returning `(closing_quote_idx, saw_escape)`.
 #[inline]
 fn scan_json_string_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    #[cfg(test)]
+    let mut steps = bytes.iter();
     let mut index = start;
     let mut escaped = false;
     let mut saw_escape = false;
 
     while index < bytes.len() {
+        #[cfg(test)]
+        steps.next().expect("JSON cursor failed to advance");
         match bytes[index] {
             b'\\' if !escaped => {
                 escaped = true;
@@ -618,10 +644,14 @@ fn scan_json_string_end(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
 ///   returning `None`.
 fn find_json_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let bytes = json.as_bytes();
+    #[cfg(test)]
+    let mut steps = bytes.iter();
     let mut index = 0;
     let mut depth = 0usize;
 
     while index < bytes.len() {
+        #[cfg(test)]
+        steps.next().expect("JSON cursor failed to advance");
         match bytes[index] {
             b'{' | b'[' => {
                 depth += 1;
@@ -641,6 +671,8 @@ fn find_json_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
                 }
 
                 while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                    #[cfg(test)]
+                    steps.next().expect("JSON cursor failed to advance");
                     index += 1;
                 }
 
@@ -650,6 +682,8 @@ fn find_json_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 
                 index += 1;
                 while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                    #[cfg(test)]
+                    steps.next().expect("JSON cursor failed to advance");
                     index += 1;
                 }
 
@@ -685,8 +719,12 @@ fn parse_json_string_value(after_colon: &str) -> Option<(String, usize)> {
 
 fn parse_json_number_value(after_colon: &str) -> Option<u32> {
     let bytes = after_colon.as_bytes();
+    #[cfg(test)]
+    let mut steps = bytes.iter();
     let mut end = 0;
     while end < bytes.len() && bytes[end].is_ascii_digit() {
+        #[cfg(test)]
+        steps.next().expect("JSON cursor failed to advance");
         end += 1;
     }
     if end == 0 || !has_json_value_boundary(&after_colon[end..]) {
@@ -2208,6 +2246,26 @@ mod tests {
     #[test]
     fn find_json_value_key_at_end_no_value() {
         assert!(find_json_value(r#"{"key"}"#, "key").is_none());
+    }
+
+    #[test]
+    fn truncated_settings_stop_at_the_end_of_the_input() {
+        assert_eq!(find_json_value(r#"{"key"  "#, "key"), None);
+        assert_eq!(find_json_value(r#"{"key":  "#, "key"), Some(""));
+        let settings = parse_settings_json(r#"{"recording_fps":60"#);
+        assert_eq!(settings.recording_fps, 60);
+    }
+
+    #[test]
+    fn ignore_unknown_members_after_the_object_closes() {
+        assert!(unknown_json_fields(r#"{} "detached": true"#).is_empty());
+    }
+
+    #[test]
+    fn unknown_string_keeps_delimiters_and_a_trailing_backslash() {
+        let fields = unknown_json_fields(r#"{"future":"a,}b\\","next":42}"#);
+        assert_eq!(fields["future"], r#""a,}b\\""#);
+        assert_eq!(fields["next"], "42");
     }
 
     #[test]
