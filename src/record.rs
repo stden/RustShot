@@ -1301,7 +1301,9 @@ unsafe fn wmf_record(
 /// ```
 #[allow(dead_code)]
 pub fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
-    ((hi as u64) << 32) | (lo as u64)
+    // `+` equals `|` here because the halves never overlap; unlike `|`, whose
+    // `^` mutant is equivalent, every mutant of `+` changes the result.
+    ((hi as u64) << 32) + (lo as u64)
 }
 
 #[cfg(windows)]
