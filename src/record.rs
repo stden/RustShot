@@ -1323,7 +1323,10 @@ unsafe fn wmf_record(
 
             let mut pool = SamplePool::new(frame_bytes);
             pool.encode_frames(filled_rx, &encoder_free_tx, |sample, time, duration| {
-                submit_prepared_sample(&sink_writer, video_idx, sample, time, duration)
+                submit_prepared_sample(&sink_writer, video_idx, sample, time, duration)?;
+                #[cfg(test)]
+                tests::LIVE_RECORDING_SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
             });
 
             sink_writer
@@ -1481,6 +1484,11 @@ where
 mod tests {
     use super::*;
     use crate::selection::test_region;
+
+    // Only the live recording test starts a working encoder in this process.
+    #[cfg(windows)]
+    pub(super) static LIVE_RECORDING_SAMPLES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
     #[test]
     fn timer_period_is_released_once_only_when_acquired() {
@@ -4617,6 +4625,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn test_record_gdi_region_capturer_and_recording_session_lifecycle() {
+        use std::sync::atomic::Ordering;
+
         let screens = screenshots::Screen::all().unwrap();
         let screen = screens
             .first()
@@ -4681,6 +4691,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&temp_dir);
 
+        let target = LIVE_RECORDING_SAMPLES.load(Ordering::Relaxed) + 3;
         let session = RecordingSession::start_in_dir(
             screen.display_info.x,
             screen.display_info.y,
@@ -4691,11 +4702,25 @@ mod tests {
         .unwrap();
         let output = session.output_path().clone();
         assert!(output.starts_with(&temp_dir));
-        std::thread::sleep(Duration::from_millis(80));
+        // The worker still needs to initialize Media Foundation after start_in_dir
+        // returns. Wait for the sink to accept frames, even on a busy runner.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while can_read_display
+            && LIVE_RECORDING_SAMPLES.load(Ordering::Relaxed) < target
+            && !session.is_finished()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let submitted = LIVE_RECORDING_SAMPLES.load(Ordering::Relaxed);
         let saved = session.stop();
         // A sandbox may enumerate a display but deny BitBlt. In that case the
         // writer must report MF_E_SINK_NO_SAMPLES_PROCESSED at finalization.
         assert_eq!(saved.is_ok(), can_read_display, "{saved:?}");
+        assert!(
+            !can_read_display || submitted >= target,
+            "stopped before three frames were submitted"
+        );
         assert!(saved.is_ok() || matches!(saved, Err(ref e) if e.contains("0xC00D4A44")));
         assert!(!can_read_display || output.metadata().unwrap().len() > 0);
 
