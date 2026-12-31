@@ -2804,23 +2804,8 @@ fn flush_pending_win32_messages() {
 #[cfg(not(windows))]
 fn flush_pending_win32_messages() {}
 
-/// Get the current cursor position in virtual screen coordinates.
-///
-/// Returns `(x, y)` in logical (virtual desktop) pixels.
 #[cfg(windows)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-pub fn get_cursor_position() -> Result<(i32, i32), String> {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-
-    let mut point = POINT::default();
-    // SAFETY: `point` is a valid mutable reference to a stack-allocated POINT.
-    // GetCursorPos writes the cursor coordinates into it; no lifetime issues.
-    unsafe {
-        GetCursorPos(&mut point).map_err(overlay_error("GetCursorPos failed"))?;
-    }
-    Ok((point.x, point.y))
-}
+pub use crate::gdi::get_cursor_position;
 
 /// Get the current cursor position in virtual screen coordinates (Linux/other).
 #[cfg(not(windows))]
@@ -9304,6 +9289,18 @@ mod tests {
                 .expect("wait for the isolated overlay test");
             assert!(status.success(), "{test} exited with {status}");
             false
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn cursor_position_reports_failure_outside_the_input_desktop() {
+            if !in_test_process() {
+                return;
+            }
+            crate::windows_test::on_hidden_desktop(|| {
+                let error = get_cursor_position().unwrap_err();
+                assert!(error.starts_with("GetCursorPos failed:"), "{error}");
+            });
         }
 
         #[cfg(windows)]

@@ -59,6 +59,26 @@ class MergeGateTests(unittest.TestCase):
             self.assertIn(f"--exclude src/{module}.rs", linux)
             self.assertNotIn(f"src/{module}.rs", windows)
 
+    def test_mutation_shards_route_windows_items_and_keep_portable_code_on_linux(self) -> None:
+        workflow = yaml.safe_load((GITHUB / "workflows/mutations.yml").read_text(encoding="utf-8"))
+        windows = re.compile(workflow["jobs"]["mutations"]["env"]["WINDOWS_MUTANTS"])
+        for name in (
+            "autorun_key", "sync_autorun", "open_directory", "open_directory_with",
+            "open_screenshot_directory_win32", "<impl Drop for WindowBitmap>::drop",
+            "capture_active_window_win32", "record_loop_win32", "choose_sink_writer",
+            "capture_recording_frame", "media_buffer_len", "wait_for_encoder",
+            "join_encoder", "queue_capture", "capture_frames", "resolved_monitor_attributes",
+        ):
+            self.assertRegex(f"replace {name} with ()", windows)
+        for name in (
+            "sync_autorun_with_handlers", "open_screenshot_directory", "capture_active_window_platform",
+            "record_loop", "get_cursor_position", "validate_window_capture_rect", "capture_fallback_into",
+        ):
+            self.assertNotRegex(f"replace {name} with ()", windows)
+        self.assertRegex("src/gdi.rs:13:5: replace get_cursor_position", windows)
+        self.assertRegex("delete match arm WindowEvent::KeyboardInput{event, ..}", windows)
+        self.assertNotRegex("delete match arm WindowEvent::CursorMoved{position, ..}", windows)
+
     def test_gate_requires_every_job(self) -> None:
         workflow = yaml.safe_load((GITHUB / "workflows/ci.yml").read_text(encoding="utf-8"))
         jobs = workflow["jobs"]

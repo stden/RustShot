@@ -7,6 +7,20 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFOEXW,
 };
 
+/// Get the current cursor position in virtual desktop coordinates.
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn get_cursor_position() -> Result<(i32, i32), String> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut point = POINT::default();
+    // SAFETY: GetCursorPos writes into the caller's live POINT.
+    unsafe {
+        GetCursorPos(&mut point).map_err(|error| format!("GetCursorPos failed: {error}"))?;
+    }
+    Ok((point.x, point.y))
+}
+
 pub(crate) fn valid_monitor_size(width: i32, height: i32) -> bool {
     width > 0 && height > 0
 }

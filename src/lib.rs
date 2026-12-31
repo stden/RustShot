@@ -51,7 +51,8 @@
 #[path = "../tests/support/mod.rs"]
 mod desktop_test;
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 #[path = "../tests/support/desktop.rs"]
 mod windows_test;
 
@@ -76,10 +77,16 @@ mod tests {
     /// cargo-mutants skips a plain `cfg(test)` item but mutates `cfg(all(test, ...))`.
     #[test]
     fn desktop_test_harness_stays_out_of_mutation_testing() {
-        const HARNESS: &str = "#[cfg(test)]\n#[cfg(target_os = \"linux\")]\n\
-                               #[path = \"../tests/support/mod.rs\"]\nmod desktop_test;";
-        for source in [include_str!("lib.rs"), include_str!("main.rs")] {
-            assert!(source.replace("\r\n", "\n").contains(HARNESS));
+        for (root, source) in [
+            ("lib", include_str!("lib.rs")),
+            ("main", include_str!("main.rs")),
+        ] {
+            let source = source.replace("\r\n", "\n");
+            for platform in ["target_os = \"linux\"", "windows"] {
+                let attrs =
+                    format!("#[cfg(test)]\n#[cfg({platform})]\n#[path = \"../tests/support/");
+                assert!(source.contains(&attrs), "{root}.rs: {platform}");
+            }
         }
     }
 }

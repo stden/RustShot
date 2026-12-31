@@ -79,6 +79,7 @@ fn run_child(session: &str, depth: u8) -> bool {
         .env("XDG_SESSION_TYPE", session)
         .env("GDK_BACKEND", "x11")
         .env("NO_AT_BRIDGE", "1")
+        .env_remove("RUSTSHOT_SELECTION_OUTPUT")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")

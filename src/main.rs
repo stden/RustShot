@@ -46,7 +46,8 @@ mod linux_desktop;
 mod selection_clipboard;
 #[cfg(windows)]
 mod settings_dialog;
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 #[path = "../tests/support/windows.rs"]
 mod windows_test;
 
@@ -340,7 +341,7 @@ fn report_hotkey_error(message: &str) {
     #[cfg(windows)]
     {
         use windows::core::PCWSTR;
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING};
         let message = settings::wide(message);
         let title = settings::wide("RustShot shortcuts");
         // SAFETY: The UTF-16 buffers remain alive until the modal call returns.
@@ -349,7 +350,7 @@ fn report_hotkey_error(message: &str) {
                 None,
                 PCWSTR(message.as_ptr()),
                 PCWSTR(title.as_ptr()),
-                MB_OK | MB_ICONWARNING,
+                MB_ICONWARNING, // The default button is OK.
             );
         }
     }
@@ -1256,8 +1257,11 @@ fn open_screenshots_folder_with_handlers<CreateDir, OpenDir>(
 }
 
 #[cfg(windows)]
+use open_screenshot_directory_win32 as open_screenshot_directory;
+
+#[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn open_screenshot_directory(path: &Path) {
+fn open_screenshot_directory_win32(path: &Path) {
     folder::open_directory(path)
         .unwrap_or_else(|e| error!("Failed to open screenshots directory: {e}"));
 }
@@ -2086,10 +2090,13 @@ mod tests {
             init_logging(&settings::log_file_path());
             let event_loop = linux_desktop::test_event_loop();
             let mut app = RustShotApp::new(settings::load_settings).unwrap();
-            app.handle_window_capture(
-                settings::load_settings(),
+            // An unsupported capture must report the error and keep the tray alive.
+            assert!(app.dispatch_command(
+                tray::MenuCommand::CaptureWindow,
+                |_| panic!("active-window capture should not spawn a child"),
+                settings::load_settings,
                 capture::capture_active_window_image,
-            );
+            ));
             assert!(app.save_worker.sender.is_none());
             log::logger().flush();
             let log = std::fs::read_to_string(settings::log_file_path()).unwrap();

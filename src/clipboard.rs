@@ -221,4 +221,8 @@ fn missing_display_reports_access_failure_without_installing_an_owner() {
     let error = copy_image(&mut owner, &image::RgbaImage::new(1, 1)).unwrap_err();
     assert!(error.starts_with("Failed to access clipboard:"), "{error}");
     assert!(owner.is_none());
+
+    // Standalone selection must report a failed clipboard handoff to the caller.
+    let error = crate::deliver_selection(image::RgbaImage::new(1, 1)).unwrap_err();
+    assert!(error.starts_with("Failed to access clipboard:"), "{error}");
 }

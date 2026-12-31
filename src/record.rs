@@ -574,8 +574,11 @@ pub fn bgra_top_down_region_to_bottom_up_into(
 }
 
 #[cfg(windows)]
+use record_loop_win32 as record_loop;
+
+#[cfg(windows)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn record_loop(
+fn record_loop_win32(
     output_path: PathBuf,
     screen_x: i32,
     screen_y: i32,
@@ -1397,10 +1400,10 @@ where
     buffer
         .Lock(&mut ptr, Some(&mut capacity), None)
         .map_err(recording_error("Lock"))?;
-    let fill_res = if ptr.is_null() || length > capacity {
+    let fill_res = if ptr.is_null() || frame_bytes > capacity as usize {
         Err("Media buffer cannot hold the recording frame".to_string())
     } else {
-        // SAFETY: Lock provided at least `length` bytes until Unlock below.
+        // SAFETY: Check the slice length directly, independent of the DWORD conversion.
         fill_frame(std::slice::from_raw_parts_mut(ptr, frame_bytes))
     };
     let unlock_res = buffer.Unlock().map_err(recording_error("Unlock"));
@@ -4796,6 +4799,14 @@ mod tests {
             .unwrap();
             assert_eq!(stored, [1, 2, 3, 4]);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_buffer_len_obeys_both_dword_and_slice_limits() {
+        let max = (u32::MAX as usize).min(isize::MAX as usize);
+        assert_eq!(media_buffer_len(max), Ok(max as u32));
+        assert!(media_buffer_len(max + 1).is_err());
     }
 
     #[cfg(windows)]

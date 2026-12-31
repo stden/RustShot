@@ -475,7 +475,10 @@ pub fn capture_active_window_image() -> Result<image::RgbaImage, String> {
 }
 
 #[cfg(windows)]
-fn capture_active_window_platform() -> Result<image::RgbaImage, String> {
+use capture_active_window_win32 as capture_active_window_platform;
+
+#[cfg(windows)]
+fn capture_active_window_win32() -> Result<image::RgbaImage, String> {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: GetForegroundWindow has no preconditions.
     let hwnd = unsafe { GetForegroundWindow() };
@@ -3641,6 +3644,77 @@ mod tests {
         assert!(width > 0 && height > 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    fn in_capture_test_process() -> bool {
+        const CHILD: &str = "RUSTSHOT_WINDOW_CAPTURE_TEST";
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, name)
+            .spawn()
+            .unwrap();
+        let status =
+            crate::windows_test::wait_for_exit(&mut child, std::time::Duration::from_secs(30))
+                .unwrap();
+        assert!(status.success(), "{name} exited with {status}");
+        false
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_bitmap_drop_releases_all_gdi_objects() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, GetDC, SelectObject,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS,
+        };
+
+        // GDI counts are process-wide. Other tests may capture frames concurrently.
+        if !in_capture_test_process() {
+            return;
+        }
+        // SAFETY: Each acquisition transfers ownership of real GDI handles to
+        // the frame. The count queries use the current process pseudo-handle.
+        unsafe {
+            let acquire = || {
+                WindowBitmap::capture(
+                    GetDC(None),
+                    |screen| CreateCompatibleDC(Some(screen)),
+                    |screen| CreateCompatibleBitmap(screen, 16, 16),
+                    |memory, bitmap| SelectObject(memory, bitmap.into()),
+                    |_, _| Ok(()),
+                )
+                .unwrap()
+            };
+            let count = || GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            drop(acquire()); // Warm up any lazily allocated GDI resources.
+            let baseline = count();
+            let frame = acquire();
+            assert!(count() >= baseline + 3, "expected two DCs and one bitmap");
+            drop(frame);
+            assert_eq!(count(), baseline);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_capture_reports_no_foreground_on_an_empty_desktop() {
+        if !in_capture_test_process() {
+            return;
+        }
+        crate::windows_test::on_hidden_desktop(|| {
+            assert_eq!(
+                capture_active_window_image().unwrap_err(),
+                "No foreground window found"
+            );
+        });
     }
 
     #[cfg(windows)]

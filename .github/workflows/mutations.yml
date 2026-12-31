@@ -15,8 +15,20 @@ jobs:
     runs-on: ${{ matrix.shard == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
     env:
       # cargo-mutants also discovers functions behind cfg(windows) on Linux.
-      # Run those on Windows and use the exact complement for the Linux shards.
-      WINDOWS_MUTANTS: '^src/(gdi|settings_dialog)\.rs:|\b(capture_window_hwnd|capture_screen_packed(_with_origin)?_win32|flush_pending_win32_messages|capture_recording_area|GdiRegionCapturer|MfGuard|CoGuard|SamplePool|quoted_autorun_command|setup_autorun(_in_key)?|remove_autorun(_in_key)?)\b'
+      # Route these and native keyboard dispatch (tested via WM_KEYDOWN on a
+      # private desktop) to Windows. Linux tests the complementary set.
+      # Use distinct names for native implementations that have portable fallbacks.
+      WINDOWS_MUTANTS: >-
+        (?x)^src/(gdi|settings_dialog)\.rs:|\b(
+        capture_window_hwnd|capture_active_window_win32|WindowBitmap|
+        capture_screen_packed(_with_origin)?_win32|flush_pending_win32_messages|
+        resolved_monitor_attributes|WindowEvent::KeyboardInput|
+        record_loop_win32|capture_recording_area|capture_recording_frame|choose_sink_writer|
+        media_buffer_len|wait_for_encoder|join_encoder|queue_capture|capture_frames|
+        GdiRegionCapturer|MfGuard|CoGuard|SamplePool|
+        autorun_key|sync_autorun|quoted_autorun_command|setup_autorun(_in_key)?|remove_autorun(_in_key)?|
+        open_directory(_with)?|open_screenshot_directory_win32
+        )\b
     strategy:
       fail-fast: false
       matrix:
