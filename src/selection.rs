@@ -473,11 +473,13 @@ fn build_physical_screen_layouts(
     let mut queue = Vec::with_capacity(len);
     queue.push(anchor_index);
     let mut queue_head = 0;
-    let mut resolved_count = 1;
 
-    loop {
-        while queue_head < queue.len() && resolved_count < len {
-            let reference_index = queue[queue_head];
+    'resolve: loop {
+        while let Some(&reference_index) = queue.get(queue_head) {
+            // Each fully resolved screen enters the queue exactly once.
+            if queue.len() == len {
+                break 'resolve;
+            }
             queue_head += 1;
             let reference = &inputs[reference_index];
             let reference_x = physical_x[reference_index].unwrap();
@@ -502,13 +504,8 @@ fn build_physical_screen_layouts(
 
                 if physical_x[target_index].is_some() && physical_y[target_index].is_some() {
                     queue.push(target_index);
-                    resolved_count += 1;
                 }
             }
-        }
-
-        if resolved_count == len {
-            break;
         }
 
         // A failed lookup costs O(1). Each O(n) nearest-neighbor search resolves
@@ -526,10 +523,6 @@ fn build_physical_screen_layouts(
 
         let mut progress = false;
         for (index, input) in inputs.iter().enumerate() {
-            // Only incomplete screens can add to resolved_count or enter the queue.
-            if physical_x[index].is_some() && physical_y[index].is_some() {
-                continue;
-            }
             let x = x_bounds.resolve(
                 physical_x[index],
                 input.logical_x,
@@ -542,15 +535,17 @@ fn build_physical_screen_layouts(
                 input.logical_height,
                 || fallback_physical_y(inputs, &physical_y, index),
             );
-            if x.is_none() && y.is_none() {
-                continue;
-            }
-            progress = true;
-            physical_x[index] = physical_x[index].or(x);
-            physical_y[index] = physical_y[index].or(y);
-            if physical_x[index].is_some() && physical_y[index].is_some() {
-                queue.push(index);
-                resolved_count += 1;
+            // Only filling a missing coordinate justifies another sweep. A
+            // candidate for an already known axis cannot advance the layout.
+            let new_x = matches!((physical_x[index], x), (None, Some(_)));
+            let new_y = matches!((physical_y[index], y), (None, Some(_)));
+            if new_x || new_y {
+                progress = true;
+                physical_x[index] = physical_x[index].or(x);
+                physical_y[index] = physical_y[index].or(y);
+                if physical_x[index].is_some() && physical_y[index].is_some() {
+                    queue.push(index);
+                }
             }
         }
 
@@ -5104,6 +5099,20 @@ mod tests {
         // resolves it in time to scale the last screen's gap from 30 to 60.
         assert_eq!(layouts[2].physical_x, 50);
         assert_eq!(layouts[3].physical_x, 180);
+    }
+
+    #[test]
+    fn fallback_stops_when_only_one_axis_can_be_resolved() {
+        for (x, y) in [(200, 10), (10, 200)] {
+            let screens = [
+                screen_layout((0, 0, 100, 100), (100, 100), true),
+                screen_layout((x, y, 50, 50), (50, 50), false),
+            ];
+            assert_eq!(
+                build_physical_screen_layouts(&screens).unwrap_err(),
+                "Failed to resolve physical screen positions"
+            );
+        }
     }
 
     #[test]
