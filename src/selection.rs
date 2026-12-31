@@ -5009,6 +5009,36 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    // The references below come in middle, nearest, farthest order and share one
+    // physical position, so keeping the first, the last or the farthest candidate
+    // gives a different result from keeping the nearest one.
+
+    #[test]
+    fn fallback_physical_x_picks_nearest_of_several_left_neighbors() {
+        let inputs = vec![
+            make_screen(700, 0, 100, 100, 100, 100), // gap 200
+            make_screen(850, 0, 100, 100, 100, 100), // gap 50
+            make_screen(0, 0, 100, 100, 100, 100),   // gap 900
+            make_screen(1000, 0, 100, 100, 100, 100),
+        ];
+        let positions = vec![Some(0), Some(0), Some(0), None];
+        // Candidates: 300, 150 and 1000.
+        assert_eq!(fallback_physical_x(&inputs, &positions, 3), Some(150));
+    }
+
+    #[test]
+    fn fallback_physical_x_picks_nearest_of_several_right_neighbors() {
+        let inputs = vec![
+            make_screen(0, 0, 100, 100, 100, 100),
+            make_screen(300, 0, 100, 100, 100, 100), // gap 200
+            make_screen(150, 0, 100, 100, 100, 100), // gap 50
+            make_screen(1000, 0, 100, 100, 100, 100), // gap 900
+        ];
+        let positions = vec![None, Some(1000), Some(1000), Some(1000)];
+        // Candidates: 700, 850 and 0.
+        assert_eq!(fallback_physical_x(&inputs, &positions, 0), Some(850));
+    }
+
     // --- fallback_physical_y tests ---
 
     #[test]
@@ -5061,6 +5091,32 @@ mod tests {
         let positions = vec![Some(0)];
         let result = fallback_physical_y(&inputs, &positions, 5);
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn fallback_physical_y_picks_nearest_of_several_above_neighbors() {
+        let inputs = vec![
+            make_screen(0, 700, 100, 100, 100, 100), // gap 200
+            make_screen(0, 850, 100, 100, 100, 100), // gap 50
+            make_screen(0, 0, 100, 100, 100, 100),   // gap 900
+            make_screen(0, 1000, 100, 100, 100, 100),
+        ];
+        let positions = vec![Some(0), Some(0), Some(0), None];
+        // Candidates: 300, 150 and 1000.
+        assert_eq!(fallback_physical_y(&inputs, &positions, 3), Some(150));
+    }
+
+    #[test]
+    fn fallback_physical_y_picks_nearest_of_several_below_neighbors() {
+        let inputs = vec![
+            make_screen(0, 0, 100, 100, 100, 100),
+            make_screen(0, 300, 100, 100, 100, 100), // gap 200
+            make_screen(0, 150, 100, 100, 100, 100), // gap 50
+            make_screen(0, 1000, 100, 100, 100, 100), // gap 900
+        ];
+        let positions = vec![None, Some(1000), Some(1000), Some(1000)];
+        // Candidates: 700, 850 and 0.
+        assert_eq!(fallback_physical_y(&inputs, &positions, 0), Some(850));
     }
 
     // =========================================================================
