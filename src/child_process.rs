@@ -34,10 +34,10 @@ impl ChildProcesses {
         let deadline = Instant::now() + self.recording_shutdown_timeout;
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) if Instant::now() < deadline => {
+                Ok(None) if !deadline.saturating_duration_since(Instant::now()).is_zero() => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
+                // An exited recorder is only reaped: `kill` is a no-op for it.
                 _ => return terminate_child(&mut child),
             }
         }
@@ -169,6 +169,16 @@ mod tests {
         let result = wait_for_signal(&mut child, exited, Duration::ZERO);
         assert_eq!(result, Err(mpsc::RecvTimeoutError::Timeout));
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn running_child_is_not_reported_as_exited() {
+        let (mut child, exited) = spawn_helper("selection");
+        let running_exited = child_try_wait_exited(&mut child);
+        terminate_child(&mut child).unwrap();
+
+        assert!(!running_exited.unwrap());
+        exited.recv_timeout(Duration::from_secs(1)).unwrap();
     }
 
     #[test]
