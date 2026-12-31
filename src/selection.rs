@@ -7519,9 +7519,16 @@ mod tests {
         let rgba = vec![
             10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
         ];
-        let full = crop_selected_region(2, 2, rgba.clone(), test_region(0, 0, 2, 2)).unwrap();
+        let source = rgba.clone();
+        let pixels = source.as_ptr();
+        let full = crop_selected_region(2, 2, source, test_region(0, 0, 2, 2)).unwrap();
+        assert_eq!(full.as_raw().as_ptr(), pixels);
         assert_eq!(full.dimensions(), (2, 2));
         assert_eq!(full.into_raw(), rgba);
+
+        let top = crop_selected_region(2, 2, rgba.clone(), test_region(0, 0, 2, 1)).unwrap();
+        assert_eq!(top.dimensions(), (2, 1));
+        assert_eq!(top.as_raw(), &rgba[..8]);
 
         let sub = crop_selected_region(2, 2, rgba, test_region(1, 1, 1, 1)).unwrap();
         assert_eq!(sub.dimensions(), (1, 1));
@@ -7647,6 +7654,7 @@ mod tests {
         // Out of bounds
         assert!(crop_packed_region(4, 4, &packed, test_region(3, 0, 2, 2)).is_err());
         assert!(crop_packed_region(4, 4, &packed, test_region(0, 3, 2, 2)).is_err());
+        assert!(crop_packed_region(4, 4, &packed, test_region(0, 0, 1, 5)).is_err());
 
         // Undersized packed buffer
         assert!(crop_packed_region(4, 4, &packed[..15], test_region(0, 0, 2, 2)).is_err());
@@ -7788,6 +7796,35 @@ mod tests {
                 &mut damage,
             );
             assert_eq!(frame, render((3, 3)), "age={age}");
+        }
+    }
+
+    #[test]
+    fn overlay_render_leaves_pixels_untouched_without_a_source_or_width() {
+        let mut buffer = [42; 4];
+        render_selection_overlay_frame(&mut buffer, 0, 2, &[1; 4], 2, None, None);
+        assert_eq!(buffer, [42; 4]);
+        render_selection_overlay_frame(&mut buffer, 2, 2, &[], 2, None, None);
+        assert_eq!(buffer, [42; 4]);
+    }
+
+    #[test]
+    fn crosshair_at_bottom_edge_leaves_spare_rows_untouched() {
+        let background = [1; 6];
+        let mut buffer = [42; 6];
+        let mut damage = OverlayDamage::default();
+        for position in [None, Some((0, 2)), None] {
+            update_selection_overlay_frame(
+                &mut buffer,
+                2,
+                2,
+                &background,
+                2,
+                None,
+                position,
+                &mut damage,
+            );
+            assert_eq!(buffer[4..], [42; 2]);
         }
     }
 
@@ -8483,7 +8520,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 origin_x: 1920,
-                origin_y: 0,
+                origin_y: 100,
             },
         ];
 
@@ -8492,8 +8529,8 @@ mod tests {
         app.handle_cursor_moved_on_monitor(1, (200, 200));
         app.handle_mouse_press_on_monitor(1);
 
-        // Cursor crosses left onto Monitor 0 at (1850, 300) while button is held down
-        let redraw = app.handle_cursor_moved_on_monitor(0, (1850, 300));
+        // Monitor 1 starts 100 pixels below Monitor 0, so y=400 becomes y=300.
+        let redraw = app.handle_cursor_moved_on_monitor(0, (1850, 400));
         assert_eq!(redraw, vec![1]);
         assert_eq!(app.active_monitor, 1);
         assert_eq!(app.current_pos, Some((0, 300)));
@@ -8538,6 +8575,16 @@ mod tests {
         let (packed, w, h, idx) = app.take_selected_monitor_capture();
         assert!(packed.is_empty());
         assert_eq!((w, h, idx), (0, 0, 0));
+    }
+
+    #[test]
+    fn stale_selected_monitor_falls_back_to_the_first_capture() {
+        let mut app = SelectionApp::new_for_recording(vec![1, 2, 3, 255], 1, 1, 0, 0);
+        app.selected_monitor = app.monitor_count();
+        assert_eq!(
+            app.take_selected_monitor_capture(),
+            (vec![0x010203], 1, 1, 0)
+        );
     }
 
     #[test]
@@ -8983,6 +9030,70 @@ mod tests {
                 assert!(error.starts_with("Failed to capture screen:"), "{error}");
                 assert!(error.contains("30") && error.contains("depth"), "{error}");
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn redraw_requests_reach_only_the_requested_monitor() {
+            if !crate::desktop_test::run_on_private_display() {
+                return;
+            }
+
+            struct Redraws(Vec<WindowId>);
+            impl ApplicationHandler for Redraws {
+                fn resumed(&mut self, _: &ActiveEventLoop) {}
+
+                fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+                    if matches!(event, WindowEvent::RedrawRequested) {
+                        self.0.push(id);
+                    }
+                }
+            }
+
+            let mut event_loop = EventLoop::builder()
+                .with_x11()
+                .with_any_thread(true)
+                .build()
+                .unwrap();
+            let capture = MonitorCapture {
+                packed_background: vec![0],
+                width: 1,
+                height: 1,
+                origin_x: 0,
+                origin_y: 0,
+            };
+            let mut app = SelectionApp::with_monitors(vec![capture; 4], 1);
+            let mut ids = Vec::new();
+            let mut setup = Trace(Some(|active: &ActiveEventLoop| {
+                let extra = app.extra_monitors.iter_mut().map(|mon| &mut mon.window);
+                for slot in std::iter::once(&mut app.window).chain(extra) {
+                    // Hidden windows receive explicit redraws without X11 expose events.
+                    let attrs = WindowAttributes::default().with_visible(false);
+                    let window = active.create_window(attrs).unwrap();
+                    ids.push(window.id());
+                    *slot = Some(Rc::new(window));
+                }
+            }));
+            event_loop.pump_app_events(Some(Duration::ZERO), &mut setup);
+            assert_eq!(ids.len(), app.monitor_count());
+            for (index, id) in ids.into_iter().enumerate() {
+                assert_eq!(app.find_monitor_by_window_id(id), Some(index));
+                app.request_redraw_for_monitor(index);
+                let mut events = Redraws(Vec::new());
+                event_loop.pump_app_events(Some(Duration::ZERO), &mut events);
+                assert_eq!(events.0, [id]);
+            }
+        }
+
+        #[test]
+        fn draw_updates_the_active_monitor_only() {
+            with_overlay(|active, mut app, first, _| {
+                app.handle_cursor_moved_on_monitor(1, (4, 5));
+                app.draw();
+                assert_eq!(app.damage.current_pos, None);
+                assert_eq!(app.extra_monitors[0].damage.current_pos, Some((4, 5)));
+                app.window_event(active, first, WindowEvent::CloseRequested);
+            });
         }
 
         #[test]

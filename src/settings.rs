@@ -2198,6 +2198,21 @@ mod tests {
     }
 
     #[test]
+    fn truncated_settings_stop_at_the_end_of_the_input() {
+        assert_eq!(find_json_value(r#"{"key"  "#, "key"), None);
+        assert_eq!(find_json_value(r#"{"key":  "#, "key"), Some(""));
+        let settings = parse_settings_json(r#"{"recording_fps":60"#);
+        assert_eq!(settings.recording_fps, 60);
+    }
+
+    #[test]
+    fn unknown_string_keeps_delimiters_and_a_trailing_backslash() {
+        let fields = unknown_json_fields(r#"{"future":"a,}b\\","next":42}"#);
+        assert_eq!(fields["future"], r#""a,}b\\""#);
+        assert_eq!(fields["next"], "42");
+    }
+
+    #[test]
     fn extract_json_string_only_opening_quote_returns_none() {
         let json = r#"{ "key": " }"#;
         // The string never closes (space then } but no closing quote for value)

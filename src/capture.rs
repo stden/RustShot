@@ -3051,6 +3051,14 @@ mod tests {
         assert_eq!(first, second);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn list_screens_reports_the_private_x11_display() {
+        if crate::desktop_test::run_on_private_display() {
+            assert_eq!(list_screens(), ["Screen 0: 320x240"]);
+        }
+    }
+
     // --- save_image_optimized (additional coverage) ---
 
     fn make_patterned_image(width: u32, height: u32) -> image::RgbaImage {
