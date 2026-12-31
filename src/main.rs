@@ -33,7 +33,9 @@ use rustshot::{capture, cli, hotkeys, record, selection, settings, tray};
 
 mod child_process;
 mod clipboard;
-#[cfg(all(test, target_os = "linux"))]
+// A separate `cfg(test)` marks this harness as test code for cargo-mutants.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 #[path = "../tests/support/mod.rs"]
 mod desktop_test;
 #[cfg(any(windows, test))]

@@ -45,7 +45,9 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-#[cfg(all(test, target_os = "linux"))]
+// A separate `cfg(test)` marks this harness as test code for cargo-mutants.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 #[path = "../tests/support/mod.rs"]
 mod desktop_test;
 
@@ -67,3 +69,17 @@ pub mod record;
 pub mod selection;
 pub mod settings;
 pub mod tray;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    /// cargo-mutants skips a plain `cfg(test)` item but mutates `cfg(all(test, ...))`.
+    #[test]
+    fn desktop_test_harness_stays_out_of_mutation_testing() {
+        const HARNESS: &str = "#[cfg(test)]\n#[cfg(target_os = \"linux\")]\n\
+                               #[path = \"../tests/support/mod.rs\"]\nmod desktop_test;";
+        for source in [include_str!("lib.rs"), include_str!("main.rs")] {
+            assert!(source.replace("\r\n", "\n").contains(HARNESS));
+        }
+    }
+}
